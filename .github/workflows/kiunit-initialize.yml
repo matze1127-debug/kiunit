@@ -1,0 +1,103 @@
+name: Import Insula source and initialize kiunit development
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/kiunit-initialize.yml"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: kiunit-initialization
+  cancel-in-progress: false
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Import pinned upstream history and preserve license
+        shell: bash
+        env:
+          UPSTREAM_COMMIT: "5176e319201c58ea75af2ac5abb4b535ac76d36a"
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "matze1127-debug/kiunit"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags https://github.com/insulahq/insula.git "$UPSTREAM_COMMIT"
+          test "$(git rev-parse FETCH_HEAD)" = "$UPSTREAM_COMMIT"
+          if ! git merge-base --is-ancestor "$UPSTREAM_COMMIT" HEAD; then
+            git merge --allow-unrelated-histories --no-ff --no-commit "$UPSTREAM_COMMIT"
+            test -f LICENSE
+            test -f backend/src/app.ts
+            test -d frontend/admin-panel
+            test -d frontend/tenant-panel
+            mkdir -p docs/kiunit/upstream-workflows
+            for workflow in .github/workflows/*; do
+              [ "$workflow" = ".github/workflows/kiunit-initialize.yml" ] && continue
+              [ -f "$workflow" ] || continue
+              git mv "$workflow" docs/kiunit/upstream-workflows/
+            done
+            git mv README.md docs/kiunit/INSULA-UPSTREAM-README.md
+            cat > README.md <<'EOF'
+          # kiunit
+          
+          Schlanke, modulare, lokal betreibbare Unternehmensplattform auf Insula-Basis.
+          
+          **Entwicklung – keine Produktivfreigabe.** Der Hauptbranch enthält zunächst die unveränderte Insula-Laufzeitbasis (v2026.12.8) mit archivierten upstream CI-/Release-Workflows. Der Umbau erfolgt im Branch kiunit-modular-core. Keine Installation oder Migration eines Bestandsclusters ohne Freigabe.
+          
+          - [Verbindliche Architektur und Abnahme](docs/kiunit/ARCHITEKTUR.md)
+          - [Originaldokumentation](docs/kiunit/INSULA-UPSTREAM-README.md)
+          - [App-Katalog](https://github.com/matze1127-debug/ki-unit-insula-100)
+          - [Lizenz AGPL-3.0](LICENSE)
+          
+          Upstream: https://github.com/insulahq/insula, Commit 5176e319201c58ea75af2ac5abb4b535ac76d36a.
+          EOF
+            git add README.md docs/kiunit
+            git commit -m "Import pinned Insula source and history; isolate upstream release workflows"
+            git push origin HEAD:main
+          fi
+      - name: Start isolated mail-free overlay experiment
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --heads origin kiunit-modular-core >/dev/null 2>&1; then
+            echo "Development branch exists; leaving existing work unchanged."
+            exit 0
+          fi
+          git switch -c kiunit-modular-core
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("k8s/overlays/production/kustomization.yaml")
+          text = p.read_text()
+          targets = [
+              "stalwart-mail/", "roundcube/", "bulwark/",
+              "../../base/mail-feature-css", "allow-mail-to-postgres-netpol.yaml",
+              "webmail-ingress.yaml", "../../components/stalwart-extra-ca-trust",
+          ]
+          for target in targets:
+              line = "  - " + target + "\n"
+              if text.count(line) != 1:
+                  raise SystemExit("Unexpected upstream overlay: " + target)
+              text = text.replace(line, "")
+          p.write_text("# KIUNIT EXPERIMENT: only mail overlay resources excluded. DO NOT DEPLOY.\n" + text)
+          PY
+          mkdir -p docs/kiunit
+          {
+            echo '# Erste Abhängigkeitsinventur (statisch)'
+            echo
+            echo 'Der Entwicklungsbranch schließt sieben Mail-Ressourceneinträge aus dem Produktionsoverlay aus. Das ist nur ein erster Quellcodeversuch, keine lauffähige Installation. Mail-API, Scheduler, Bootstrap, RBAC, DNS, Datenbanken, Upgrades und Migration sind noch nicht entkoppelt.'
+            echo
+            echo '## Dateien mit Mail-/SMTP-Bezügen'
+            echo
+            echo '~~~'
+            git grep -ilE 'stalwart|roundcube|bulwark|mailbox|smtp|imap|dnsbl' -- backend/src frontend k8s scripts platform packages || true
+            echo '~~~'
+          } > docs/kiunit/MAIL-ABHAENGIGKEITEN.md
+          git add k8s/overlays/production/kustomization.yaml docs/kiunit/MAIL-ABHAENGIGKEITEN.md
+          git commit -m "Experiment: exclude direct mail overlay resources and inventory dependencies"
+          git push origin HEAD:kiunit-modular-core
