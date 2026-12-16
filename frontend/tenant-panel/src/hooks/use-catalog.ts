@@ -1,15 +1,19 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api-client';
+import { collectCatalogPages } from '@insula/api-contracts';
 import type { PaginatedResponse, CatalogEntry, CatalogEntryVersionResponse } from '@/types/api';
 
 export function useCatalog(type?: string) {
   const params = new URLSearchParams();
   if (type) params.set('type', type);
   params.set('limit', '100');
-  const qs = params.toString();
   return useQuery({
     queryKey: ['catalog', type],
-    queryFn: () => apiFetch<PaginatedResponse<CatalogEntry>>(`/api/v1/catalog?${qs}`),
+    queryFn: ({ signal }) => collectCatalogPages<CatalogEntry>(cursor => {
+      const page = new URLSearchParams(params);
+      if (cursor) page.set('cursor', cursor);
+      return apiFetch<PaginatedResponse<CatalogEntry>>(`/api/v1/catalog?${page.toString()}`, { signal });
+    }),
     staleTime: 300_000,
   });
 }

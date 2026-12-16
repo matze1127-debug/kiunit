@@ -174,3 +174,5 @@ export * from './tenant-placement.js';
 export * from './ip-canonical.js';
 export * from './mcp.js';
 export * from './route-queries.js';
+
+export * from './catalog-pages.js';
