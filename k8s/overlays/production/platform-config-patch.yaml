@@ -5,6 +5,8 @@ metadata:
   namespace: platform
 data:
   environment: "production"
+  # Experimental branch only. Do not apply to existing mail installations.
+  kiunit-integrated-mail-enabled: "false"
   log-level: "warn"
   default-storage-class: "longhorn"
   ingress-base-domain: "${DOMAIN}"
