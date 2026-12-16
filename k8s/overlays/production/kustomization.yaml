@@ -1,3 +1,4 @@
+# KIUNIT EXPERIMENT: only mail overlay resources excluded. DO NOT DEPLOY.
 # Production overlay — admin-controlled pull model (ADR-053).
 #
 # Image tags are pinned to semver by cut-release.sh. Production clusters pin
@@ -33,29 +34,23 @@ resources:
   # Cut 3: Stalwart 0.16 mail server. Cutover from v015
   # is operator-driven via scripts/cutover-stalwart-v015-to-v016.sh
   # — when production cuts over, leave this entry uncommented.
-  - stalwart-mail/
   # Roundcube webmail — always deployed alongside Stalwart on
   # staging+production. Operator-bootstrap step creates the
   # `mail-secrets` Secret + the `roundcube` PG database/role on
   # the platform CNPG cluster (scripts/bootstrap.sh:create_roundcube_db).
-  - roundcube/
   # ADR-039 — Bulwark webmail (JMAP-native). Shipped alongside Roundcube so
   # the webmail-router reconciler runs whichever engine
   # `platform_settings.default_webmail_engine` selects and scales the other to
   # 0 (only one webmail pod ever runs). Without this a fresh prod cluster
   # whose default engine is `bulwark` 404'd on webmail.${DOMAIN} (reconciler
   # had no Deployment to scale). Staging inherits this via ../production.
-  - bulwark/
   # webmail feature-visibility ConfigMap. Mounted by BOTH the
   # roundcube and bulwark Pods. The data keys are reconciler-owned — Flux is
   # told to skip them.
-  - ../../base/mail-feature-css
   # Cross-namespace NetworkPolicy so mail-namespace pods (Stalwart,
   # Roundcube, future MTA components) can reach platform Postgres.
-  - allow-mail-to-postgres-netpol.yaml
   # Public-facing Ingress for webmail.${DOMAIN}. Substituted via Flux
   # postBuild substituteFrom (platform-cluster-config / DOMAIN key).
-  - webmail-ingress.yaml
 
 # M1: pin all system workloads to nodes labelled
 # insula.host/node-role=server. Operators MUST have
@@ -77,7 +72,6 @@ components:
   # ACME CA gets its MAIL certificate from that CA too. Inert without the Secret: the
   # initContainer reproduces the image's trust store byte-for-byte. Trust only — no
   # extra egress port (a private CA on 443 needs none).
-  - ../../components/stalwart-extra-ca-trust
 
 patches:
   # ── platform-critical eviction protection ──
