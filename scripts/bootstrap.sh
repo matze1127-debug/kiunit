@@ -293,6 +293,8 @@ PLATFORM_DOMAIN=""
 # no tenant can claim it. Keep in sync with MASTER_SENTINEL_DOMAIN in
 # backend/src/modules/mail-admin/stalwart-master-user.ts.
 STALWART_MASTER_DOMAIN="local.host"
+# Experimental kiunit branch: no bundled mail by default.
+KIUNIT_INTEGRATED_MAIL_ENABLED="${KIUNIT_INTEGRATED_MAIL_ENABLED:-false}"
 K3S_SERVER_IP=""
 K3S_TOKEN=""
 # The cluster's peers as the join target reports them (verify_join_credentials):
@@ -8307,6 +8309,7 @@ generate_platform_secrets() {
     | kctl apply -f - >/dev/null
   log "platform-secrets mirrored/reconciled to platform-system namespace."
 
+  if [[ "$KIUNIT_INTEGRATED_MAIL_ENABLED" == true ]]; then
   # Stalwart mail StatefulSet mounts a `stalwart-secrets` Secret with the
   # admin + master credentials. Without it, stalwart-mail-0 hangs in
   # CreateContainerConfigError. Historically this Secret was generated
@@ -8395,6 +8398,7 @@ STALWART_EOF
     chmod 600 /etc/platform/valkey-credentials
     log "valkey-auth created. Password persisted to /etc/platform/valkey-credentials."
   fi
+  fi
 
   # The backend's db/seed.js refuses to seed the default admin user
   # unless ADMIN_PASSWORD is set in the platform-api pod env. Generate
@@ -8446,6 +8450,7 @@ EOF
     log "Admin seed credentials written to /etc/insula/admin-credentials (root-only) — login ${admin_email}."
   fi
 
+  if [[ "$KIUNIT_INTEGRATED_MAIL_ENABLED" == true ]]; then
   # Phase 1 (RocksDB migration): mail-pg-app-credentials Secret removed.
   # Stalwart no longer uses CNPG PostgreSQL — the DataStore is RocksDB on
   # a local-path PVC (stalwart-rocksdb-data). No PG credentials needed.
@@ -8698,6 +8703,7 @@ PATCH
     log "Deleting legacy bulwark-impersonator-secrets Secret (sidecar retired)."
     kctl delete secret -n mail bulwark-impersonator-secrets --ignore-not-found
   fi
+  fi
 }
 
 create_platform_configmap() {
@@ -8721,14 +8727,17 @@ create_platform_configmap() {
   [[ -n "${TRUST_CA_FILE:-}" && -f "${TRUST_CA_FILE}" ]] && extra_ca_src="${TRUST_CA_FILE}"
   kctl create secret generic platform-extra-ca-trust --namespace=platform \
     --from-file=ca-bundle.crt="${extra_ca_src}" --dry-run=client -o yaml | kctl apply -f - >/dev/null
+  if [[ "$KIUNIT_INTEGRATED_MAIL_ENABLED" == true ]]; then
   # Mirror into the mail namespace: Bulwark (mail ns) makes the same server-side https fetch
   # to Stalwart JMAP and needs the identical extra-CA trust (NODE_EXTRA_CA_CERTS + the
   # optional mount in k8s/base/bulwark/deployment.yaml). Cross-namespace secret mounts are
   # not allowed, so each namespace carries its own copy. Best-effort: the mount is optional.
   kctl create secret generic platform-extra-ca-trust --namespace=mail \
     --from-file=ca-bundle.crt="${extra_ca_src}" --dry-run=client -o yaml | kctl apply -f - >/dev/null 2>&1 || true
+  fi
   log "platform-extra-ca-trust secret ready ($([[ "$extra_ca_src" == /dev/null ]] && echo 'empty — built-in roots only' || echo "seeded from ${TRUST_CA_FILE}"))."
   seed_release_source_configmap
+  if [[ "$KIUNIT_INTEGRATED_MAIL_ENABLED" == true ]]; then
   # Stalwart trusts only its system store, rebuilt from this Secret by the stalwart-extra-ca
   # component's init container. It must exist BEFORE the Stalwart pod first starts: the
   # bootstrap's own Stalwart configure creates the ACME provider, and that fails with a
@@ -8743,17 +8752,19 @@ create_platform_configmap() {
       warn "could not create stalwart-extra-ca in the mail namespace — Stalwart will not trust ${TRUST_CA_FILE}; the mail certificate cannot come from that CA."
     fi
   fi
+  fi
 
   # Support-email default: reuse the operator's ACME email if available —
   # that's already a verified contact address, and the operator typically
   # wants support requests to route to them on a fresh install. Override
   # post-install via the System Settings UI.
   local support_email="${SUPPORT_EMAIL:-${ACME_EMAIL:-}}"
-  local platform_name_value="${PLATFORM_NAME:-Hosting Platform}"
+  local platform_name_value="${PLATFORM_NAME:-kiunit}"
 
   kctl create configmap platform-config \
     --namespace=platform \
     --from-literal=environment="$PLATFORM_ENV" \
+    --from-literal=kiunit-integrated-mail-enabled="$KIUNIT_INTEGRATED_MAIL_ENABLED" \
     --from-literal=version="0.0.0" \
     --from-literal=default-storage-class="${DEFAULT_STORAGE_CLASS:-longhorn}" \
     --from-literal=cluster-issuer-name="$issuer_name" \
@@ -8802,7 +8813,7 @@ create_platform_configmap() {
   #
   # Only written when non-empty: an absent ConfigMap leaves the optional env unset
   # and the reconciler uses its own public-LE default, exactly as before.
-  if [[ -n "${STALWART_ACME_DIRECTORY:-}" ]]; then
+  if [[ "$KIUNIT_INTEGRATED_MAIL_ENABLED" == true && -n "${STALWART_ACME_DIRECTORY:-}" ]]; then
     log "Seeding platform-mail-acme ConfigMap (directory=${STALWART_ACME_DIRECTORY})..."
     kctl create configmap platform-mail-acme \
       --namespace=platform \
@@ -11430,7 +11441,9 @@ verify_install() {
   # These run after the Traefik check because they depend on Flux having applied
   # the workloads; a missing pod is a no-op, not a failure.
   ensure_hostport_dnat "verify-install" "SFTP gateway" "platform-system" "app=sftp-gateway" 23022
-  ensure_hostport_dnat "verify-install" "Stalwart mail" "mail" "app=stalwart-mail" 25
+  if [[ "$KIUNIT_INTEGRATED_MAIL_ENABLED" == true ]]; then
+    ensure_hostport_dnat "verify-install" "Stalwart mail" "mail" "app=stalwart-mail" 25
+  fi
 
   # Re-check the PLUGIN subsystem here too, for the same reason the portmap
   # self-test runs twice: Flux's first reconcile rolls the Traefik DS, and the
@@ -12046,7 +12059,7 @@ run_preflight() {
   fi
 
   # Outbound mail ports — a warning only (see check_outbound_mail_ports).
-  check_outbound_mail_ports
+  if [[ "$KIUNIT_INTEGRATED_MAIL_ENABLED" == true ]]; then check_outbound_mail_ports; fi
 
   # IPv6. Surfaced as a decision, not a default, because k3s cannot change
   # cluster CIDRs after install: a node that installs IPv4-only today can only
@@ -12636,11 +12649,11 @@ run_create_cluster() {
   # bootstrap_stalwart_v016 is a CLUSTER-WIDE one-time operation owned
   # by the FIRST server (it bootstraps the single stalwart-mail
   # Deployment for the whole cluster). Joins never reach this function.
-  bootstrap_stalwart_v016
+  if [[ "$KIUNIT_INTEGRATED_MAIL_ENABLED" == true ]]; then bootstrap_stalwart_v016; fi
   # Cut 3: Roundcube webmail PG database+role provisioning.
   # Runs after Stalwart bootstrap so platform CNPG is up + Roundcube
   # secrets exist. Idempotent — DO BLOCK skips if role/db already exist.
-  create_roundcube_db
+  if [[ "$KIUNIT_INTEGRATED_MAIL_ENABLED" == true ]]; then create_roundcube_db; fi
   # Install-time default only; the operator owns it afterwards via the
   # System Backups UI. See the function header for why it is not in the
   # Flux-managed manifest.
@@ -12650,7 +12663,7 @@ run_create_cluster() {
   # Runs after bootstrap_stalwart_v016 (so Stalwart is up + the recovery
   # admin can authenticate to the cli). Idempotent — re-runs only update
   # credentials/roles to converge after rotation.
-  provision_stalwart_master_user
+  if [[ "$KIUNIT_INTEGRATED_MAIL_ENABLED" == true ]]; then provision_stalwart_master_user; fi
   # Platform-api's separate bouncer key + pre-registered "platform-api"
   # bouncer name. Runs LATE in phase 3 because it needs the CrowdSec
   # Deployment to be ready (cscli exec). Idempotent — re-runs reuse
@@ -12699,6 +12712,12 @@ run_create_cluster() {
 
 main() {
   parse_args "$@"
+  # This source branch does not yet have a validated kiunit release or a tested migration.
+  # Refuse real bootstrap before changing the host; upstream signed releases must not be used by accident.
+  case "$KIUNIT_INTEGRATED_MAIL_ENABLED" in true|false) ;; *) error "KIUNIT_INTEGRATED_MAIL_ENABLED must be true or false";; esac
+  if [[ "$DRY_RUN" != true ]]; then
+    error "kiunit modular-core is not released. Real bootstrap is blocked until release and isolated-cluster acceptance are implemented."
+  fi
   check_root
   check_os
   # Declared BEFORE the first ui_phase, or preflight renders "[1/0]". A create

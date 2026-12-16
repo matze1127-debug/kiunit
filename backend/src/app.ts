@@ -998,7 +998,7 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
           './modules/tenant-lifecycle/suspended-page.js'
         );
         const [sw, ta, taMw, sp] = await Promise.all([
-          reconcileStalwartWebadminIngress(app.db, k8s.custom, app.log),
+          integratedMailEnabled ? reconcileStalwartWebadminIngress(app.db, k8s.custom, app.log) : Promise.resolve(null),
           reconcileTunnelAnchorIngress(app.db, k8s.custom, app.log),
           // The anchor is `reconcile: disabled`, so a manifest change reaches
           // fresh installs only — existing clusters gain the WAF chain here.
@@ -1007,13 +1007,13 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
           reconcileSuspendedPageIngress(app.db, k8s.custom, app.log, cfg.CLUSTER_ISSUER_NAME as string | undefined),
         ]);
         if (
-          sw.ingressRoute?.patched || sw.certificate?.patched ||
+          sw?.ingressRoute?.patched || sw?.certificate?.patched ||
           ta.ingressRoute?.patched || ta.certificate?.patched || taMw.patched ||
           sp.created.length > 0 || sp.ingressRoute?.patched || sp.certificate?.patched ||
           (sp.redirects?.repointed.length ?? 0) > 0
         ) {
           app.log.info(
-            { stalwartWebadmin: sw.host, tunnelAnchor: ta.host, suspendedPage: sp.host },
+            { stalwartWebadmin: sw?.host, tunnelAnchor: ta.host, suspendedPage: sp.host },
             'startup: platform-owned Traefik hosts reconciled from DB apex',
           );
         }
@@ -2138,24 +2138,26 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
           );
         }
 
-        // R-X8: mail-restic via shim reconciler. Owns the mail-restic
-        // Secret when the 3-class `mail` shim binding is set; defers
-        // to legacy mail-target-sync when only `system_mail` is bound.
-        try {
-          const { startMailResticShimReconciler } = await import(
-            './modules/backup-rclone-shim/mail-restic-scheduler.js'
-          );
-          const mailResticHandle = startMailResticShimReconciler(
-            app.db,
-            { core: k8sForImapsync.core },
-            app.log,
-          );
-          app.addHook('onClose', () => mailResticHandle.stop());
-        } catch (err) {
-          app.log.warn(
-            { err },
-            'mail-restic-shim: scheduler start failed (non-blocking)',
-          );
+        if (integratedMailEnabled) {
+          // R-X8: mail-restic via shim reconciler. Owns the mail-restic
+          // Secret when the 3-class `mail` shim binding is set; defers
+          // to legacy mail-target-sync when only `system_mail` is bound.
+          try {
+            const { startMailResticShimReconciler } = await import(
+              './modules/backup-rclone-shim/mail-restic-scheduler.js'
+            );
+            const mailResticHandle = startMailResticShimReconciler(
+              app.db,
+              { core: k8sForImapsync.core },
+              app.log,
+            );
+            app.addHook('onClose', () => mailResticHandle.stop());
+          } catch (err) {
+            app.log.warn(
+              { err },
+              'mail-restic-shim: scheduler start failed (non-blocking)',
+            );
+          }
         }
 
         // R-X7: etcd-snap-via-shim CronJob suspend toggle reconciler.
@@ -2234,49 +2236,51 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
           app.log.warn({ err }, 'cadence: scheduler start failed (non-blocking)');
         }
 
-        // stalwart-snapshot CronJob reconciler. Flips spec.suspend false
-        // ONLY when a mail-class backup target is bound (no pointless
-        // restic churn without a target), and SSA-asserts spec.schedule
-        // (default */30, or the operator override) so the Flux
-        // schedule-strip leaves a valid value → platform Kustomization
-        // reaches Ready on fresh bootstrap. 5-min tick + cold-start kick,
-        // non-blocking on failure.
-        try {
-          const { startMailSnapshotCronJobReconciler } = await import(
-            './modules/mail-admin/snapshot-cronjob-scheduler.js'
-          );
-          const mailSnapHandle = startMailSnapshotCronJobReconciler(
-            app.db,
-            { batch: k8sForImapsync.batch },
-            app.log,
-            // R17.1: the firing engine spawns snapshot Jobs via
-            // triggerMailSnapshot, which builds its own k8s clients.
-            { kubeconfigPath: kubePath },
-          );
-          app.addHook('onClose', () => mailSnapHandle.stop());
-        } catch (err) {
-          app.log.warn(
-            { err },
-            'mail-snapshot-cronjob: scheduler start failed (non-blocking)',
-          );
-        }
+        if (integratedMailEnabled) {
+          // stalwart-snapshot CronJob reconciler. Flips spec.suspend false
+          // ONLY when a mail-class backup target is bound (no pointless
+          // restic churn without a target), and SSA-asserts spec.schedule
+          // (default */30, or the operator override) so the Flux
+          // schedule-strip leaves a valid value → platform Kustomization
+          // reaches Ready on fresh bootstrap. 5-min tick + cold-start kick,
+          // non-blocking on failure.
+          try {
+            const { startMailSnapshotCronJobReconciler } = await import(
+              './modules/mail-admin/snapshot-cronjob-scheduler.js'
+            );
+            const mailSnapHandle = startMailSnapshotCronJobReconciler(
+              app.db,
+              { batch: k8sForImapsync.batch },
+              app.log,
+              // R17.1: the firing engine spawns snapshot Jobs via
+              // triggerMailSnapshot, which builds its own k8s clients.
+              { kubeconfigPath: kubePath },
+            );
+            app.addHook('onClose', () => mailSnapHandle.stop());
+          } catch (err) {
+            app.log.warn(
+              { err },
+              'mail-snapshot-cronjob: scheduler start failed (non-blocking)',
+            );
+          }
 
-        // Daily prune of the mail-snapshot repo. The snapshot Job only
-        // forgets (RESTIC_PRUNE_MODE=platform in its template); reclaiming
-        // runs here at most once per 24h across all replicas. Hourly tick,
-        // first one 15 min after start. Non-blocking on failure.
-        try {
-          const { startMailSnapshotPruneScheduler } = await import(
-            './modules/mail-admin/snapshot-prune.js'
-          );
-          const mailPruneHandle = startMailSnapshotPruneScheduler(
-            app.db,
-            k8sForImapsync.core,
-            app.log,
-          );
-          app.addHook('onClose', () => mailPruneHandle.stop());
-        } catch (err) {
-          app.log.warn({ err }, 'mail-snapshot-prune: scheduler start failed (non-blocking)');
+          // Daily prune of the mail-snapshot repo. The snapshot Job only
+          // forgets (RESTIC_PRUNE_MODE=platform in its template); reclaiming
+          // runs here at most once per 24h across all replicas. Hourly tick,
+          // first one 15 min after start. Non-blocking on failure.
+          try {
+            const { startMailSnapshotPruneScheduler } = await import(
+              './modules/mail-admin/snapshot-prune.js'
+            );
+            const mailPruneHandle = startMailSnapshotPruneScheduler(
+              app.db,
+              k8sForImapsync.core,
+              app.log,
+            );
+            app.addHook('onClose', () => mailPruneHandle.stop());
+          } catch (err) {
+            app.log.warn({ err }, 'mail-snapshot-prune: scheduler start failed (non-blocking)');
+          }
         }
 
         // What each backup target holds per class, and its free space —
@@ -2447,16 +2451,18 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
         const pvJanitorHandle = startReleasedPvJanitor(app.db, k8sForImapsync);
         app.addHook('onClose', () => pvJanitorHandle.stop());
 
-        // Mail-store reaper — every mail failover leaves the old local-path
-        // PVC directory on the source node forever (six found on staging
-        // after one day of drills). Nothing else reaps them: the standby
-        // janitor only matches mail-stack-standby.deelected-*, and
-        // orphaned-volumes looks at PV objects, not local-path directories
-        // whose PV is already deleted. 48h grace so a failover stays
-        // reversible by hand.
-        const { startMailPvcReaper } = await import('./modules/mail-admin/mail-pvc-reaper.js');
-        const mailPvcReaperHandle = startMailPvcReaper(app.db, k8sForImapsync);
-        app.addHook('onClose', () => mailPvcReaperHandle.stop());
+        if (integratedMailEnabled) {
+          // Mail-store reaper — every mail failover leaves the old local-path
+          // PVC directory on the source node forever (six found on staging
+          // after one day of drills). Nothing else reaps them: the standby
+          // janitor only matches mail-stack-standby.deelected-*, and
+          // orphaned-volumes looks at PV objects, not local-path directories
+          // whose PV is already deleted. 48h grace so a failover stays
+          // reversible by hand.
+          const { startMailPvcReaper } = await import('./modules/mail-admin/mail-pvc-reaper.js');
+          const mailPvcReaperHandle = startMailPvcReaper(app.db, k8sForImapsync);
+          app.addHook('onClose', () => mailPvcReaperHandle.stop());
+        }
 
         // ADR-045 W14 follow-up: upgrade reconciler (MONITOR-ONLY). While an
         // upgrade is in flight (pending_update_version set) it advances the
@@ -2576,24 +2582,24 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
           // Reachability is checked on the TICK, not in the request path:
           // notifying from listMailBackups' route would tell an operator only
           // when someone already had the page open.
-          listMailBackups: async () => {
+          listMailBackups: integratedMailEnabled ? async () => {
             const { listMailBackups } = await import('./modules/mail-admin/backups.js');
             return listMailBackups({
               db: app.db,
               core: k8sForImapsync.core,
               batch: k8sForImapsync.batch,
             });
-          },
+          } : undefined,
           // The check follows the mail snapshot schedule — the same cron, toggle
           // and wall-clock zone the snapshot scheduler fires on.
-          mailSchedule: async () => {
+          mailSchedule: integratedMailEnabled ? async () => {
             const { resolveDesiredSchedule, resolveMailScheduleEnabled } = await import('./modules/mail-admin/snapshot-cronjob-reconciler.js');
             const { resolvePlatformTimeZone } = await import('./modules/system-settings/platform-timezone.js');
             const [cron, enabled, timeZone] = await Promise.all([
               resolveDesiredSchedule(app.db), resolveMailScheduleEnabled(app.db), resolvePlatformTimeZone(app.db),
             ]);
             return { cron, enabled, timeZone };
-          },
+          } : undefined,
         });
         app.addHook('onClose', () => freshnessStop());
 
@@ -2683,218 +2689,220 @@ export async function buildApp(deps: AppDependencies): Promise<FastifyInstance> 
         });
         app.addHook('onClose', () => walArchiveHealthStop());
 
-        // DR watcher: monitors active mail node health every 30s and triggers
-        // restore-based auto-failover when auto_failover_enabled=true and the
-        // active node has been NotReady for >= failover_threshold_seconds.
-        const { startDrWatcher } = await import('./modules/mail-admin/dr-watcher.js');
-        const drWatcherStop = startDrWatcher({
-          db: app.db,
-          core: k8sForImapsync.core,
-          apps: k8sForImapsync.apps,
-          batch: k8sForImapsync.batch,
-          kubeconfigPath: kubePath,
-          logger: {
-            warn: (...args: unknown[]) => app.log.warn(args.join(' ')),
-            info: (...args: unknown[]) => app.log.info(args.join(' ')),
-          },
-        });
-        app.addHook('onClose', () => drWatcherStop());
+        if (integratedMailEnabled) {
+          // DR watcher: monitors active mail node health every 30s and triggers
+          // restore-based auto-failover when auto_failover_enabled=true and the
+          // active node has been NotReady for >= failover_threshold_seconds.
+          const { startDrWatcher } = await import('./modules/mail-admin/dr-watcher.js');
+          const drWatcherStop = startDrWatcher({
+            db: app.db,
+            core: k8sForImapsync.core,
+            apps: k8sForImapsync.apps,
+            batch: k8sForImapsync.batch,
+            kubeconfigPath: kubePath,
+            logger: {
+              warn: (...args: unknown[]) => app.log.warn(args.join(' ')),
+              info: (...args: unknown[]) => app.log.info(args.join(' ')),
+            },
+          });
+          app.addHook('onClose', () => drWatcherStop());
 
-        // Migration orphan reconciler — sweeps mail_migration_runs rows
-        // older than 2h that are stuck in non-terminal state. Without
-        // this, any platform-api restart mid-migration leaves a row
-        // pinned in `running` forever and blocks every subsequent
-        // migration with MAIL_MIGRATION_ALREADY_RUNNING. 5-min cadence
-        // — orchestration is rare and 2h grace window is well past the
-        // worst-case real run time.
-        const migrationReconcilerTimer = setInterval(async () => {
-          try {
-            const { reconcileAbandonedMailMigrations } = await import('./modules/mail-admin/migration.js');
-            await reconcileAbandonedMailMigrations(app.db, {
-              info: (m) => app.log.info(m),
-              warn: (m) => app.log.warn(m),
-            });
-          } catch (err) {
-            app.log.warn({ err }, '[migration-reconciler] tick error');
-          }
-        }, 5 * 60_000);
-        app.addHook('onClose', () => clearInterval(migrationReconcilerTimer));
-
-        // Proxy-networks reconciler: keeps Stalwart's `proxyNetworks` on every
-        // mail NetworkListener in sync with the cluster's server-role node IPs.
-        // Required for haproxy DaemonSet (allServerNodes mode) to forward
-        // connections with PROXY-v2 — Stalwart only honors PROXY-v2 frames
-        // whose source IP is in proxyNetworks. Empty node sets are NEVER
-        // pushed; see proxy-networks-reconciler.ts header for the security
-        // rationale (defends against 0.0.0.0/0 IP-spoofing vulnerability).
-        const { startProxyNetworksReconciler } = await import(
-          './modules/mail-admin/proxy-networks-reconciler.js'
-        );
-        const proxyNetworksStop = startProxyNetworksReconciler({
-          db: app.db,
-          core: k8sForImapsync.core,
-          kubeconfigPath: kubePath,
-          logger: {
-            warn: (...args: unknown[]) => app.log.warn(args.join(' ')),
-            info: (...args: unknown[]) => app.log.info(args.join(' ')),
-          },
-        });
-        app.addHook('onClose', () => proxyNetworksStop());
-
-        // Stalwart Domain + Listener self-healing reconciler. Bridges the
-        // gap when bootstrap.sh:configure_stalwart_full silently dropped
-        // a step (or never ran), or when admin operator-edits the
-        // mail_server_hostname and expects the cert / Stalwart Domain /
-        // submission+imap+http-acme listeners to follow. Decouples mail
-        // bring-up from NS-delegation status — ACME HTTP-01 only needs
-        // the A record + port 80, not a full apex delegation. See
-        // backend/src/modules/mail-admin/stalwart-domain-reconciler.ts
-        // header for the full rationale.
-        const { startStalwartDomainReconciler } = await import(
-          './modules/mail-admin/stalwart-domain-reconciler.js'
-        );
-        const stalwartDomainStop = startStalwartDomainReconciler({
-          core: k8sForImapsync.core,
-          custom: k8sForImapsync.custom,
-          db: app.db,
-          kubeconfigPath: kubePath,
-          logger: {
-            warn: (...args: unknown[]) => app.log.warn(args.join(' ')),
-            info: (...args: unknown[]) => app.log.info(args.join(' ')),
-          },
-        });
-        app.addHook('onClose', () => stalwartDomainStop());
-
-        // self-heal the stalwart-snapshot CronJob retention env
-        // on startup so operator-set values in backup_schedules.mail take
-        // effect even if a prior write completed before this PR shipped
-        // (when the CronJob had hardcoded --keep-last 48). Fire-and-forget;
-        // failures are non-fatal (CronJob may not exist yet on fresh installs).
-        void (async () => {
-          try {
-            const { applyMailSnapshotRetention } = await import(
-              './modules/mail-admin/snapshot-settings.js'
-            );
-            const r = await applyMailSnapshotRetention(app.db, { kubeconfigPath: kubePath });
-            app.log.info(
-              { retentionDays: r.retentionDays, retentionCount: r.retentionCount, patched: r.patched },
-              'startup: applied mail snapshot retention to stalwart-snapshot CronJob env',
-            );
-          } catch (err) {
-            app.log.warn({ err }, 'startup: applyMailSnapshotRetention failed (non-fatal)');
-          }
-        })();
-
-        // IMAP-concurrency reverter: tenant-bundles capture + backup-restore
-        // executors transiently elevate Stalwart's x:Imap.maxConcurrent from
-        // 16 → 64 around mailbox Jobs to let imap-restore.py --workers 4
-        // open four concurrent connections per user. This scheduler reverts
-        // back to 16 when no mailbox Jobs are in-flight, so Stalwart sits at
-        // its memory-conservative default during idle periods. Safe to run
-        // on every replica — the reverter checks a DB-backed gauge before
-        // writing. See backend/src/modules/mail-admin/imap-concurrency.ts.
-        const { startImapConcurrencyReverter } = await import(
-          './modules/mail-admin/imap-concurrency.js'
-        );
-        const imapConcurrencyStop = startImapConcurrencyReverter(app.db);
-        app.addHook('onClose', () => imapConcurrencyStop());
-
-        // DNS-resolver reconciler: keeps Stalwart's resolver at one in-flight
-        // query. Two concurrent nameservers (every dual-stack pod has them)
-        // trip a hickory-dns bug that fails DNSSEC validation on any chain
-        // with a truncated answer — mail to .na/.org/.co.za stalled for days.
-        // See backend/src/modules/mail-admin/dns-resolver-reconciler.ts.
-        const { startDnsResolverReconciler } = await import(
-          './modules/mail-admin/dns-resolver-reconciler.js'
-        );
-        const dnsResolverStop = startDnsResolverReconciler();
-        app.addHook('onClose', () => dnsResolverStop());
-
-        // App-password limit reconciler: keeps Stalwart's per-account limit at
-        // 11 or more — 10 login passwords plus one "Open webmail" session.
-        // Stalwart's default of 5 (expired ones counted) left mailboxes unable
-        // to open webmail or take a new login password.
-        // See backend/src/modules/mail-admin/app-password-limit-reconciler.ts.
-        const { startAppPasswordLimitReconciler } = await import(
-          './modules/mail-admin/app-password-limit-reconciler.js'
-        );
-        const appPasswordLimitStop = startAppPasswordLimitReconciler();
-        app.addHook('onClose', () => appPasswordLimitStop());
-
-        // Mail-task orphan reaper: mark stale 'running'
-        // mail.migration / mail.port-exposure tasks as 'failed' on boot.
-        // Without this, an orphaned task from a previous pod's
-        // in-flight work blocks the next operator action (the
-        // port-exposure DB-level guard refuses for up to 24h). Runs
-        // BEFORE the port-exposure / placement reconcilers so they see
-        // the cleaned state.
-        // It reaps only rows whose owner is gone (no live liveness lease), so it
-        // also runs periodically: an owner that dies after this replica booted
-        // (the old pod of a rolling restart) is caught within the lease TTL.
-        try {
-          const { reapMailTaskOrphans, MAIL_TASK_REAPER_INTERVAL_MS } = await import(
-            './modules/mail-admin/orphan-reaper.js'
-          );
-          const reapOnce = async (when: string): Promise<void> => {
+          // Migration orphan reconciler — sweeps mail_migration_runs rows
+          // older than 2h that are stuck in non-terminal state. Without
+          // this, any platform-api restart mid-migration leaves a row
+          // pinned in `running` forever and blocks every subsequent
+          // migration with MAIL_MIGRATION_ALREADY_RUNNING. 5-min cadence
+          // — orchestration is rare and 2h grace window is well past the
+          // worst-case real run time.
+          const migrationReconcilerTimer = setInterval(async () => {
             try {
-              const reaped = await reapMailTaskOrphans(app.db);
-              if (reaped.tasksReaped > 0 || reaped.runsReaped > 0) {
-                app.log.warn({ ...reaped }, `mail-task orphan reaper: cleared rows whose owner is gone (${when})`);
-              }
+              const { reconcileAbandonedMailMigrations } = await import('./modules/mail-admin/migration.js');
+              await reconcileAbandonedMailMigrations(app.db, {
+                info: (m) => app.log.info(m),
+                warn: (m) => app.log.warn(m),
+              });
             } catch (err) {
-              app.log.warn({ err }, `mail-task orphan reaper failed (${when}, non-fatal)`);
+              app.log.warn({ err }, '[migration-reconciler] tick error');
             }
-          };
-          await reapOnce('boot');
-          const reaperTimer = setInterval(() => { void reapOnce('periodic'); }, MAIL_TASK_REAPER_INTERVAL_MS);
-          reaperTimer.unref?.();
-          app.addHook('onClose', () => clearInterval(reaperTimer));
-        } catch (err) {
-          app.log.warn({ err }, 'mail-task orphan reaper could not start (non-fatal)');
-        }
+          }, 5 * 60_000);
+          app.addHook('onClose', () => clearInterval(migrationReconcilerTimer));
 
-        // Phase 2 streamline: on first install the DB default is
-        // mailPortExposureMode='allServerNodes' but nothing has applied the
-        // haproxy DaemonSet yet. Drive cluster state to match the DB value
-        // once at startup. Idempotent — if state already matches, the calls
-        // are no-ops. Fire-and-forget; failures get logged via the catch.
-        const { ensureMailPortExposureApplied } = await import(
-          './modules/mail-admin/port-exposure.js'
-        );
-        void ensureMailPortExposureApplied(app.db, { kubeconfigPath: kubePath })
-          .catch((err: unknown) => {
+          // Proxy-networks reconciler: keeps Stalwart's `proxyNetworks` on every
+          // mail NetworkListener in sync with the cluster's server-role node IPs.
+          // Required for haproxy DaemonSet (allServerNodes mode) to forward
+          // connections with PROXY-v2 — Stalwart only honors PROXY-v2 frames
+          // whose source IP is in proxyNetworks. Empty node sets are NEVER
+          // pushed; see proxy-networks-reconciler.ts header for the security
+          // rationale (defends against 0.0.0.0/0 IP-spoofing vulnerability).
+          const { startProxyNetworksReconciler } = await import(
+            './modules/mail-admin/proxy-networks-reconciler.js'
+          );
+          const proxyNetworksStop = startProxyNetworksReconciler({
+            db: app.db,
+            core: k8sForImapsync.core,
+            kubeconfigPath: kubePath,
+            logger: {
+              warn: (...args: unknown[]) => app.log.warn(args.join(' ')),
+              info: (...args: unknown[]) => app.log.info(args.join(' ')),
+            },
+          });
+          app.addHook('onClose', () => proxyNetworksStop());
+
+          // Stalwart Domain + Listener self-healing reconciler. Bridges the
+          // gap when bootstrap.sh:configure_stalwart_full silently dropped
+          // a step (or never ran), or when admin operator-edits the
+          // mail_server_hostname and expects the cert / Stalwart Domain /
+          // submission+imap+http-acme listeners to follow. Decouples mail
+          // bring-up from NS-delegation status — ACME HTTP-01 only needs
+          // the A record + port 80, not a full apex delegation. See
+          // backend/src/modules/mail-admin/stalwart-domain-reconciler.ts
+          // header for the full rationale.
+          const { startStalwartDomainReconciler } = await import(
+            './modules/mail-admin/stalwart-domain-reconciler.js'
+          );
+          const stalwartDomainStop = startStalwartDomainReconciler({
+            core: k8sForImapsync.core,
+            custom: k8sForImapsync.custom,
+            db: app.db,
+            kubeconfigPath: kubePath,
+            logger: {
+              warn: (...args: unknown[]) => app.log.warn(args.join(' ')),
+              info: (...args: unknown[]) => app.log.info(args.join(' ')),
+            },
+          });
+          app.addHook('onClose', () => stalwartDomainStop());
+
+          // self-heal the stalwart-snapshot CronJob retention env
+          // on startup so operator-set values in backup_schedules.mail take
+          // effect even if a prior write completed before this PR shipped
+          // (when the CronJob had hardcoded --keep-last 48). Fire-and-forget;
+          // failures are non-fatal (CronJob may not exist yet on fresh installs).
+          void (async () => {
+            try {
+              const { applyMailSnapshotRetention } = await import(
+                './modules/mail-admin/snapshot-settings.js'
+              );
+              const r = await applyMailSnapshotRetention(app.db, { kubeconfigPath: kubePath });
+              app.log.info(
+                { retentionDays: r.retentionDays, retentionCount: r.retentionCount, patched: r.patched },
+                'startup: applied mail snapshot retention to stalwart-snapshot CronJob env',
+              );
+            } catch (err) {
+              app.log.warn({ err }, 'startup: applyMailSnapshotRetention failed (non-fatal)');
+            }
+          })();
+
+          // IMAP-concurrency reverter: tenant-bundles capture + backup-restore
+          // executors transiently elevate Stalwart's x:Imap.maxConcurrent from
+          // 16 → 64 around mailbox Jobs to let imap-restore.py --workers 4
+          // open four concurrent connections per user. This scheduler reverts
+          // back to 16 when no mailbox Jobs are in-flight, so Stalwart sits at
+          // its memory-conservative default during idle periods. Safe to run
+          // on every replica — the reverter checks a DB-backed gauge before
+          // writing. See backend/src/modules/mail-admin/imap-concurrency.ts.
+          const { startImapConcurrencyReverter } = await import(
+            './modules/mail-admin/imap-concurrency.js'
+          );
+          const imapConcurrencyStop = startImapConcurrencyReverter(app.db);
+          app.addHook('onClose', () => imapConcurrencyStop());
+
+          // DNS-resolver reconciler: keeps Stalwart's resolver at one in-flight
+          // query. Two concurrent nameservers (every dual-stack pod has them)
+          // trip a hickory-dns bug that fails DNSSEC validation on any chain
+          // with a truncated answer — mail to .na/.org/.co.za stalled for days.
+          // See backend/src/modules/mail-admin/dns-resolver-reconciler.ts.
+          const { startDnsResolverReconciler } = await import(
+            './modules/mail-admin/dns-resolver-reconciler.js'
+          );
+          const dnsResolverStop = startDnsResolverReconciler();
+          app.addHook('onClose', () => dnsResolverStop());
+
+          // App-password limit reconciler: keeps Stalwart's per-account limit at
+          // 11 or more — 10 login passwords plus one "Open webmail" session.
+          // Stalwart's default of 5 (expired ones counted) left mailboxes unable
+          // to open webmail or take a new login password.
+          // See backend/src/modules/mail-admin/app-password-limit-reconciler.ts.
+          const { startAppPasswordLimitReconciler } = await import(
+            './modules/mail-admin/app-password-limit-reconciler.js'
+          );
+          const appPasswordLimitStop = startAppPasswordLimitReconciler();
+          app.addHook('onClose', () => appPasswordLimitStop());
+
+          // Mail-task orphan reaper: mark stale 'running'
+          // mail.migration / mail.port-exposure tasks as 'failed' on boot.
+          // Without this, an orphaned task from a previous pod's
+          // in-flight work blocks the next operator action (the
+          // port-exposure DB-level guard refuses for up to 24h). Runs
+          // BEFORE the port-exposure / placement reconcilers so they see
+          // the cleaned state.
+          // It reaps only rows whose owner is gone (no live liveness lease), so it
+          // also runs periodically: an owner that dies after this replica booted
+          // (the old pod of a rolling restart) is caught within the lease TTL.
+          try {
+            const { reapMailTaskOrphans, MAIL_TASK_REAPER_INTERVAL_MS } = await import(
+              './modules/mail-admin/orphan-reaper.js'
+            );
+            const reapOnce = async (when: string): Promise<void> => {
+              try {
+                const reaped = await reapMailTaskOrphans(app.db);
+                if (reaped.tasksReaped > 0 || reaped.runsReaped > 0) {
+                  app.log.warn({ ...reaped }, `mail-task orphan reaper: cleared rows whose owner is gone (${when})`);
+                }
+              } catch (err) {
+                app.log.warn({ err }, `mail-task orphan reaper failed (${when}, non-fatal)`);
+              }
+            };
+            await reapOnce('boot');
+            const reaperTimer = setInterval(() => { void reapOnce('periodic'); }, MAIL_TASK_REAPER_INTERVAL_MS);
+            reaperTimer.unref?.();
+            app.addHook('onClose', () => clearInterval(reaperTimer));
+          } catch (err) {
+            app.log.warn({ err }, 'mail-task orphan reaper could not start (non-fatal)');
+          }
+
+          // Phase 2 streamline: on first install the DB default is
+          // mailPortExposureMode='allServerNodes' but nothing has applied the
+          // haproxy DaemonSet yet. Drive cluster state to match the DB value
+          // once at startup. Idempotent — if state already matches, the calls
+          // are no-ops. Fire-and-forget; failures get logged via the catch.
+          const { ensureMailPortExposureApplied } = await import(
+            './modules/mail-admin/port-exposure.js'
+          );
+          void ensureMailPortExposureApplied(app.db, { kubeconfigPath: kubePath })
+            .catch((err: unknown) => {
+              app.log.warn(
+                { err },
+                'mail port-exposure startup reconcile failed; cluster may drift from DB until next operator action',
+              );
+            });
+
+          // A1 follow-up: ensure both stalwart-mail AND
+          // bulwark Deployments are pinned to mailActiveNode on every
+          // platform-api boot. Bulwark's static manifest dropped the
+          // topologySpread + nodeSelector — without this reconciler a
+          // fresh Bulwark pod would schedule on any node, breaking the
+          // co-location invariant. Idempotent + fire-and-forget.
+          const { ensureMailStackPlacementApplied } = await import(
+            './modules/mail-admin/placement.js'
+          );
+          void ensureMailStackPlacementApplied(app.db, {
+            kubeconfigPath: kubePath,
+            logger: {
+              warn: (...args: unknown[]) => app.log.warn(args.join(' ')),
+            },
+          }).then(async (added) => {
+            // A standby labelled here (placement drifted while no API ran) has no
+            // operator behind it: a system task every admin sees.
+            if (added.length === 0) return;
+            const { enrollStandbyPrepareTasks } = await import('./modules/mail-admin/standby-prepare-task.js');
+            await enrollStandbyPrepareTasks(app.db, added, { userId: null }, app.log);
+          }).catch((err: unknown) => {
             app.log.warn(
               { err },
-              'mail port-exposure startup reconcile failed; cluster may drift from DB until next operator action',
+              'mail-stack placement startup reconcile failed; bulwark + stalwart may not be co-located until next migration',
             );
           });
-
-        // A1 follow-up: ensure both stalwart-mail AND
-        // bulwark Deployments are pinned to mailActiveNode on every
-        // platform-api boot. Bulwark's static manifest dropped the
-        // topologySpread + nodeSelector — without this reconciler a
-        // fresh Bulwark pod would schedule on any node, breaking the
-        // co-location invariant. Idempotent + fire-and-forget.
-        const { ensureMailStackPlacementApplied } = await import(
-          './modules/mail-admin/placement.js'
-        );
-        void ensureMailStackPlacementApplied(app.db, {
-          kubeconfigPath: kubePath,
-          logger: {
-            warn: (...args: unknown[]) => app.log.warn(args.join(' ')),
-          },
-        }).then(async (added) => {
-          // A standby labelled here (placement drifted while no API ran) has no
-          // operator behind it: a system task every admin sees.
-          if (added.length === 0) return;
-          const { enrollStandbyPrepareTasks } = await import('./modules/mail-admin/standby-prepare-task.js');
-          await enrollStandbyPrepareTasks(app.db, added, { userId: null }, app.log);
-        }).catch((err: unknown) => {
-          app.log.warn(
-            { err },
-            'mail-stack placement startup reconcile failed; bulwark + stalwart may not be co-located until next migration',
-          );
-        });
+        }
       } catch (err) {
         // Catch covers the entire mail-related scheduler block above
         // (mail-imapsync, mail-stats, cnpg-backup-health, dr-watcher,
