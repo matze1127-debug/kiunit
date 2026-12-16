@@ -1,0 +1,61 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: platform-config
+  namespace: platform
+data:
+  environment: "staging"
+  log-level: "info"
+  default-storage-class: "longhorn"
+  ingress-base-domain: "${DOMAIN}"
+  # Substituted, never literal — see k8s/base/platform-config.yaml for why.
+  cluster-issuer-name: "${CLUSTER_ISSUER_NAME}"
+  admin-url: "https://admin.${DOMAIN}"
+  tenant-url: "https://tenant.${DOMAIN}"
+  # Canonical public URL used to mint CRL distribution URLs in mTLS
+  # provider metadata. Set to the admin host so the CRL endpoint
+  # matches the JWT-scoped API surface.
+  public-url: "https://admin.${DOMAIN}"
+  cors-origins: "https://admin.${DOMAIN},https://tenant.${DOMAIN}"
+  # Per-tenant sidecar image — pull from GHCR on real clusters.
+  file-manager-image: "ghcr.io/insulahq/insula/file-manager:5ad08ac@sha256:f72129af98b66ffd152377d801e6ca5023fbac725c7de3b0ed6135b5dafc15a7"
+  # Private Worker — clients dial in to this WSS host with their token.
+  # The wildcard A record `tunnels.${DOMAIN}` must point at cluster
+  # ingress (set up at install time, no per-tenant DNS work needed).
+  tunnel-base-url: "wss://tunnels.${DOMAIN}"
+  private-worker-frps-image: "fatedier/frps:v0.72.0"
+  # DEV hands out the development build (`edge`); `latest` is the newest release
+  # (release.yml), which is what production and staging hand out.
+  private-worker-agent-image: "ghcr.io/insulahq/insula/private-worker-agent:edge"
+  # CI-MANAGED (pin-config-image.sh) — do not hand-edit; the next build of each
+  # image overwrites these with `:<tag>@sha256:<digest>`.
+  tenant-backup-tools-image: "ghcr.io/insulahq/insula/tenant-backup-tools:e4d2c10@sha256:969db3ee361582856b3900c60bacd7f1e549a41181664d14d0e3038ce408856a"
+  migration-tools-image: "ghcr.io/insulahq/insula/migration-tools:efd83d9@sha256:8311f3155b5593728dd916f5ba6c8059ffa819124a3a4229bda486e043d2cd4a"
+  claim-validator-image: "ghcr.io/insulahq/insula/claim-validator:e0f6dea@sha256:5c13925e7f686e0eb2e75166f9de478b53bd1832a2da37bca60dcb90463f1f87"
+  node-terminal-image: "ghcr.io/insulahq/insula/node-terminal:8a5a7f8@sha256:18efdbc47d530bc8cd84b9c74e635af8d4ec950fbd00e816af5e56ea274e853a"
+  # Longhorn dashboard URL for the Storage Configuration iframe.
+  # path route on the admin host (same-origin) — the
+  # longhorn.<apex> subdomain was removed.
+  longhorn-url: "/longhorn/"
+  # Domain of the admin-UI gate cookie (platform_ui_gate) only, so the
+  # gate on stalwart.<apex> sees it. Session and refresh cookies stay
+  # host-only (auth/session.ts).
+  session-cookie-domain: ".${DOMAIN}"
+  # Passkey (WebAuthn) RP — placeholder-templated. ${DOMAIN} is
+  # resolved by Flux postBuild.substituteFrom (and by bootstrap.sh's
+  # envsubst pass at install time). Kept in the overlay so Flux's
+  # platform-config-patch carries them too — the bootstrap-only path
+  # gets overwritten by Flux on every reconcile, so the SoT must be
+  # in the overlay for clusters running Flux.
+  passkey-rp-id: "${DOMAIN}"
+  passkey-rp-name: "Insula (staging)"
+  passkey-origins: "https://admin.${DOMAIN},https://tenant.${DOMAIN}"
+  # Admin node-terminal (ADR-041 — privileged root shell on cluster
+  # nodes via nsenter into host PID 1). super_admin-only with 30-min
+  # step-up freshness; audited to audit_logs. Enabled on staging by
+  # default so operators have a break-glass tool against k3s host
+  # issues without SSH.
+  node-terminal-enabled: "true"
+  # Allowlist for publicWssOrigin — host portion of cors-origins.
+  # Belt-and-braces against X-Forwarded-Host spoofing.
+  platform-public-hosts: "admin.${DOMAIN},tenant.${DOMAIN}"

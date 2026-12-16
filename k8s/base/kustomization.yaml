@@ -1,0 +1,238 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - namespaces.yaml
+  - priority-classes.yaml
+  - platform-tenant-ops/namespace.yaml
+  - rbac.yaml
+  # Admission-time limits on the platform-api ServiceAccount (pods/exec scope).
+  - platform-api-guardrails/
+  - network-policies.yaml
+  - resource-quotas.yaml
+  # System-namespace LimitRanges that flip BestEffort control-plane
+  # pods (Calico, cert-manager, CNPG, Longhorn CSI sidecars) into
+  # Burstable QoS so they are not first-evicted under pressure.
+  - limit-ranges-system.yaml
+  - platform-config.yaml
+  - platform-version.yaml
+  # cluster-issuers.yaml is NOT included here — ClusterIssuers are created
+  # imperatively by bootstrap.sh with the correct ACME email address.
+  # See scripts/bootstrap.sh install_cert_manager() function.
+  - database.yaml
+  - backend-deployment.yaml
+  - admin-deployment.yaml
+  - tenant-deployment.yaml
+  - cluster-trusted-proxies-cm.yaml
+  - platform-suspended.yaml
+  - platform-bandwidth-exceeded.yaml
+  # k8s/base/ingress.yaml was REMOVED in the Traefik migration. The
+  # platform-ingress is no longer a static placeholder Kustomize resource —
+  # platform-api's ingress-reconciler creates an IngressRoute (traefik.io/
+  # v1alpha1) from scratch on startup using the admin/tenant panel URLs
+  # stored in system_settings. See backend/src/modules/system-settings/
+  # ingress-reconciler.ts.
+  - sftp-gateway.yaml
+  - sftp-gateway-netpol.yaml
+  - plesk-migration/namespace.yaml
+  - plesk-migration/networkpolicy.yaml
+  # cluster-network — CRDs (ClusterTrustedRange, ClusterPendingPeer)
+  # that drive the always-on set-mode firewall. Must apply BEFORE
+  # firewall-reconciler so the reconciler's informers can resolve
+  # the kinds at startup. See docs/operations/CLUSTER_NETWORK.md.
+  - cluster-network/
+  # firewall-reconciler — single DaemonSet running TWO reconcile
+  # goroutines against the host's nft state via libnftnl netlink:
+  #   peer goroutine (cluster scope):
+  #     Nodes + ClusterPendingPeer + ClusterTrustedRange
+  #       → cluster_peers_v{4,6}, trusted_ranges_v{4,6}
+  #   tenant-ports goroutine (per-node scope):
+  #     Pods on $NODE_NAME (filtered to tenant namespaces)
+  #       → tenant_ports_{tcp,udp}
+  # bootstrap.sh declares all six nft sets on every node; this
+  # DaemonSet is the only writer at runtime. Replaces the prior
+  # peer-firewall-reconciler + worker-firewall-reconciler split.
+  # See docs/operations/CLUSTER_NETWORK.md +
+  # docs/operations/CLUSTER_NETWORK.md.
+  - firewall-reconciler/
+  # security-probe — read-only host posture probe. Writes one
+  # ConfigMap per node (security-probe-<node>) into platform-system
+  # with SSH config, mesh interface detection, a conntrack sample, and
+  # CIS-style hardening flags. Backend
+  # `security-hardening` module reads these for the
+  # /settings/security-hardening admin page.
+  - security-probe/
+  # host-config-reconciler — OBSERVE-ONLY host-config drift detector (W10).
+  # Reads the host-config-desired ConfigMap + live /proc/sys, writes one
+  # ConfigMap per node (host-config-drift-<node>) classifying each desired
+  # sysctl ok|drift|unreadable|not-allowed. NEVER writes host state (mirrors
+  # security-probe's read-only posture). The desired policy is seeded by
+  # platform-migration 0002 (W9).
+  - host-config-reconciler/
+  # host-config-reader — least-privilege kubeconfig distributor for WORKER hosts.
+  # Worker nodes have no k3s admin kubeconfig, so `platform-ops host-config`
+  # couldn't read the desired-state CMs there (host-migrations never ran on
+  # workers). A tiny DaemonSet writes a scoped (get-on-5-CMs) kubeconfig to
+  # /etc/platform/host-config/kubeconfig on each worker; the converger falls back
+  # to it. Workers only — control-plane uses the admin k3s.yaml.
+  - host-config-reader/
+  # system-upgrade-controller — no-SSH k3s/kernel/apt node upgrades via in-cluster
+  # Plan CRs (ADR-045 W12, vendored rancher SUC v0.21.1). INERT until a Plan
+  # exists; Plans are created only at runtime by `platform-ops cluster upgrade`
+  # (gated), never committed here. Controller runs non-root/drops-ALL-caps; only
+  # the per-node upgrade Jobs it spawns are privileged. CI: ci-system-upgrade-check.sh.
+  - system-upgrade-controller/
+  # backup-rclone-shim — universal backup mediator DaemonSet. Every
+  # backup caller (CNPG plugin-barman-cloud sidecar, etcd CronJob,
+  # restic CronJobs, rclone-push jobs) speaks S3 to this shim, which
+  # translates to whatever upstream backend the operator configured.
+  # See ADR-043 §13a.
+  - backup-rclone-shim/
+  # cnpg-system — CNPG plugin-barman-cloud (R-X6). The plugin runs as
+  # a Deployment alongside the CNPG operator; CNPG Clusters reference
+  # it via spec.plugins[]. Reconciler at
+  # backend/src/modules/backup-rclone-shim/postgres-objectstore.ts
+  # materialises the per-Cluster ObjectStore CR + ScheduledBackup CR
+  # from the SYSTEM-class target binding.
+  - cnpg-system/
+  # oauth2-proxy is DELIBERATELY NOT in the base — it depends on Dex OIDC,
+  # which runs ONLY in dev/dind/staging (production uses external IAM / the
+  # cookie gate, and ci-no-dex-in-production forbids Dex there). Deploying it
+  # in the base wedged production's oauth2-proxy Init:0/1 forever on a Dex
+  # `wait-for-dex-discovery` that can never succeed. It is now pulled in
+  # explicitly by exactly the overlays that ship Dex (development, dind,
+  # staging → `../../base/oauth2-proxy`). Do NOT re-add it here.
+  # private-worker-tunnel — cluster-wide singletons for the Private
+  # Worker feature: cert-manager Certificate for tunnels.${DOMAIN} and
+  # the anchor Ingress that holds the TLS cert + catch-all backend.
+  # Per-tenant tunnel-{slug} Ingresses + ExternalName Services + frps
+  # Deployments are materialised at runtime by the backend reconciler
+  # in backend/src/modules/private-workers/. See
+  # docs/operations/PRIVATE_WORKER.md for the full design.
+  - private-worker-tunnel/
+  # Stakater Reloader — watches annotated Secrets/ConfigMaps and rolls
+  # StatefulSets/Deployments on change. Replaces the brittle cert-reload
+  # CronJob that exec'd into stalwart-mail-0 with admin credentials.
+  - reloader/
+  # Daily cluster-wide sweep of completed Jobs older than 7d.
+  # Defensive layer behind ttlSecondsAfterFinished (enforced at create
+  # time by ci-job-ttl-check); catches Jobs we don't control directly
+  # — Longhorn snapshot jobs, third-party operators, ad-hoc kubectl.
+  - job-gc-cronjob.yaml
+  # Version-poller (W11) — hourly GitHub Releases fetch + cosign-verify →
+  # platform_settings.available_version. Fail-closed: an unsigned/tampered
+  # release is never surfaced. No k8s RBAC; reads GitHub, writes one DB table.
+  - version-poller-cronjob.yaml
+  # Traefik v3 controller — IngressRoute + Middleware CRDs.
+  # Installed imperatively by bootstrap.sh (helm upgrade --install traefik).
+  # This directory holds the Kustomize-managed companion resources:
+  # global Middleware CRs (compress, admin-auth, crowdsec, modsecurity-crs)
+  # that IngressRoutes in any namespace reference via allowCrossNamespace.
+  - traefik/
+  # ACME DNS-01 solver webhook (ADR-058) — the aggregated API that lets
+  # cert-manager publish challenge TXT records through the platform's own
+  # DNS provider groups. This is what makes wildcard certificates
+  # possible for tenant domains, on every provider type, without copying
+  # DNS credentials into the cert-manager namespace.
+  - acme-webhook/
+  # CrowdSec local-API — platform-wide IP-reputation gate. The
+  # `crowdsec@traefik` Middleware (above) queries this Service's LAPI
+  # on every request via the maxlerebourg/crowdsec-bouncer-traefik-plugin
+  # Yaegi plugin loaded in bootstrap.sh's install_traefik.
+  - crowdsec/
+  # Log-processing agent — a SEPARATE base because it must land in
+  # platform-system. The crowdsec namespace enforces Pod Security `baseline`,
+  # which forbids the hostPath the agent needs to read Traefik's access log,
+  # and that kustomization pins `namespace: crowdsec` for everything in it.
+  - crowdsec-agent/
+  # OWASP ModSecurity-CRS — tenant-opt-in WAF backend. The
+  # `modsecurity-crs@traefik` Middleware (above) proxies request bodies
+  # to this Deployment's Service for verdict via the
+  # platform's ModSecurity Yaegi plugin (traefik/plugins/modsecurity). Lives in the
+  # `traefik` namespace alongside the controller (matching the
+  # Middleware's `modSecurityUrl` constant).
+  - modsecurity-crs/
+  # Tenant custom-error-pages backend. Referenced by per-route `errors`
+  # Middlewares (annotation-sync emits one per ingress_routes row with
+  # customErrorCodes set). Lives in
+  # platform-system so the cross-namespace ref pins explicitly to a
+  # platform-managed Service — a tenant cannot hijack the error page
+  # by creating their own `tenant-errors` Service.
+  - tenant-errors/
+  # CronJob that mirrors live Node ExternalIPs into the Traefik
+  # Service.spec.externalIPs every 5 min. Without it the Service has
+  # no externalIPs and tenant traffic only works against whichever IP
+  # public DNS happens to point to. This makes the platform survive
+  # any single node outage at the IP layer (paired with multi-A DNS).
+  - ingress-external-ips/
+  # longhorn/ is NOT included in base — Longhorn itself is installed per-
+  # environment via the bootstrap script, and the dashboard Ingress
+  # depends on a TLS cert-manager issuer that varies by overlay. Each
+  # overlay that wants the dashboard adds `k8s/base/longhorn` or its own
+  # equivalent to its resources + supplies an Ingress patch.
+  #
+  # stalwart-mail/ is NOT included here yet — uncomment in M10 after
+  # end-to-end validation on local DinD k3s. Until then the dev overlay
+  # wires it directly via k8s/overlays/dind/stalwart-mail/.
+  # - stalwart-mail/
+
+# ── platform eviction protection ──
+# Every base Deployment/StatefulSet gets priorityClassName
+# platform-critical so kubelet memory eviction always takes tenant pods
+# (tenant-default, priority 0) first. DaemonSets are deliberately NOT
+# blanket-patched — the host agents carry system-node-critical (2e9)
+# explicitly and a blanket add would DOWNGRADE them. See
+# k8s/base/priority-classes.yaml. The production overlay applies the
+# same patches to its mail/webmail resources.
+#
+# CronJobs get platform-maintenance (9000) instead — one rank below
+# platform-critical, so under memory pressure the kubelet sheds a backup
+# Job before the API or the mail server, while both still outrank every
+# tenant pod. Preemption policy is unchanged (PreemptLowerPriority):
+# platform work must never be blocked by a tenant workload. See
+# priority-classes.yaml for why `Never` was rejected.
+patches:
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: add
+        path: /spec/template/spec/priorityClassName
+        value: platform-critical
+  - target:
+      kind: StatefulSet
+    patch: |-
+      - op: add
+        path: /spec/template/spec/priorityClassName
+        value: platform-critical
+  - target:
+      kind: CronJob
+    patch: |-
+      - op: add
+        path: /spec/jobTemplate/spec/template/spec/priorityClassName
+        value: platform-maintenance
+
+# ── Error-page content ───────────────────────────────────────────────────────
+# Generated, not inlined, so the name-suffix hash rolls the Deployment on any
+# edit. Each ConfigMap is mounted TWICE — the HTML at /usr/share/nginx/html
+# (re-read per request) and nginx.conf at /etc/nginx/conf.d (read once at
+# startup). With a fixed name a change applied by halves: the page updated and
+# its server config silently did not.
+#
+# `namespace:` is REQUIRED on each entry. This kustomization sets no global
+# namespace and both Deployments carry `namespace: platform` inline, so without
+# it the generated ConfigMap lands namespace-less AND Kustomize refuses to
+# rewrite the volume reference — the name-reference transformer only matches
+# within a namespace. The result would be a Deployment pointing at a ConfigMap
+# name that does not exist, i.e. pods stuck creating.
+configMapGenerator:
+  - name: platform-suspended-content
+    namespace: platform
+    files:
+      - error-pages/suspended/index.html
+      - error-pages/suspended/nginx.conf
+  - name: platform-bandwidth-exceeded-content
+    namespace: platform
+    files:
+      - error-pages/bandwidth-exceeded/index.html
+      - error-pages/bandwidth-exceeded/nginx.conf
+

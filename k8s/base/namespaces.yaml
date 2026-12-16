@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    purpose: management
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    purpose: observability
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hosting
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    purpose: tenant-workloads
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: platform-system
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    purpose: platform-services
+---
+# Flux GitOps controller namespace. Declared here so a single-shot
+# kustomize-apply (e.g. `./scripts/local.sh up`) can land the
+# k8s/base/flux/*.yaml manifests without a flux-system-ns-not-found
+# error. scripts/bootstrap.sh's install_flux step also creates this
+# namespace imperatively (idempotent — both work, kustomize apply
+# wins on first call).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: flux-system
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    purpose: gitops

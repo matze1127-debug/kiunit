@@ -1,0 +1,534 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/${{ github.repository }}
+
+jobs:
+  # Checks that need no secret run first, outside the release environment, so
+  # a tag that is not a release fails before anyone is asked to approve it.
+  tag-is-a-release:
+    name: Tag is a release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      # Releases are cut from main (cut-release.sh refuses anything else). A
+      # tag on a commit main does not contain is not a release, whoever pushed
+      # it: refuse before anything is built or signed.
+      - name: The tag names a commit on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::${GITHUB_REF_NAME} names ${GITHUB_SHA}, which is not on main — not releasing it."
+            exit 1
+          fi
+
+      # The tag MUST match platform/VERSION at the tagged commit (ADR-045
+      # Decision 5 — cut-release.sh keeps them in lockstep). Refuse a mismatch
+      # so a hand-pushed tag can never ship a version the code doesn't claim.
+      - name: Validate tag matches platform/VERSION
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          FILE_VERSION=$(tr -d '[:space:]' < platform/VERSION)
+          if [ "$TAG_VERSION" != "$FILE_VERSION" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} != platform/VERSION ($FILE_VERSION) — use scripts/cut-release.sh"
+            exit 1
+          fi
+          echo "tag matches platform/VERSION: $FILE_VERSION"
+
+  build-and-release:
+    name: Build & Release
+    needs: tag-is-a-release
+    runs-on: ubuntu-latest
+    # The release signing key lives in this environment, not in the
+    # repository's secrets: only a run for a `v*` tag may deploy to it, and it
+    # waits for a required reviewer. A workflow on any other ref — a pushed
+    # branch, an edited workflow — cannot read the key. `v*` tags themselves
+    # are admin-only (repository ruleset). RELEASING.md.
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      # The manifest step (after the binaries are built) runs release-workload-changes.py,
+      # which needs PyYAML and `kubectl kustomize` — check now, so a missing tool fails the
+      # release in seconds instead of after the build.
+      - name: Release tooling present
+        run: python3 -c 'import yaml' && kubectl kustomize --help >/dev/null
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      # Build all 3 images with semver tag only (no :latest — that's build-deploy.yml's job)
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: .
+          file: backend/Dockerfile
+          push: true
+          tags: ${{ env.IMAGE_PREFIX }}/backend:${{ steps.version.outputs.version }}
+
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: .
+          file: frontend/admin-panel/Dockerfile
+          push: true
+          tags: ${{ env.IMAGE_PREFIX }}/admin-panel:${{ steps.version.outputs.version }}
+
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: .
+          file: frontend/tenant-panel/Dockerfile
+          push: true
+          tags: ${{ env.IMAGE_PREFIX }}/tenant-panel:${{ steps.version.outputs.version }}
+
+      # These three are the images production runs. A release built from the
+      # same tree as a gated DEV build can still pick up a CRITICAL published
+      # since, so they are gated here too, before anything is signed or the
+      # GitHub release exists (a rerun after the fix publishes it).
+      - name: Trivy gate (backend)
+        uses: ./.github/actions/trivy-gate
+        with:
+          image-ref: ${{ env.IMAGE_PREFIX }}/backend:${{ steps.version.outputs.version }}
+
+      - name: Trivy gate (admin-panel)
+        uses: ./.github/actions/trivy-gate
+        with:
+          image-ref: ${{ env.IMAGE_PREFIX }}/admin-panel:${{ steps.version.outputs.version }}
+
+      - name: Trivy gate (tenant-panel)
+        uses: ./.github/actions/trivy-gate
+        with:
+          image-ref: ${{ env.IMAGE_PREFIX }}/tenant-panel:${{ steps.version.outputs.version }}
+
+      # The private-worker agent: the one platform image that runs OUTSIDE the
+      # cluster, on tenants' own hardware, from a snippet that names `:latest`.
+      # Built here from the tag (amd64 + arm64 — home boxes), gated, and only
+      # then — on a stable release — moved to `latest`. development pushes
+      # `edge` (ci-private-worker-agent.yml); `latest` used to follow every
+      # development build, so tenants ran unreleased agents.
+      - uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a # v4
+
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: images/private-worker-agent
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE_PREFIX }}/private-worker-agent:${{ steps.version.outputs.version }}
+
+      - name: Trivy gate (private-worker-agent)
+        uses: ./.github/actions/trivy-gate
+        with:
+          image-ref: ${{ env.IMAGE_PREFIX }}/private-worker-agent:${{ steps.version.outputs.version }}
+
+      - name: Move private-worker-agent:latest to this release (stable only)
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          docker buildx imagetools create \
+            -t "${IMAGE_PREFIX}/private-worker-agent:latest" \
+            "${IMAGE_PREFIX}/private-worker-agent:${{ steps.version.outputs.version }}"
+
+      # platform-ops operator CLI (ADR-045 / W17): build the self-contained Node
+      # SEA binary for both arches and cosign-sign each (key-based, OFFLINE — no
+      # Rekor upload, matching the bootstrap verify path). Uploaded as Release
+      # assets that bootstrap.sh fetches + verifies. If COSIGN_PRIVATE_KEY is not
+      # set the binaries ship UNSIGNED and the bootstrap auto-install stays
+      # dormant (fail-closed) — see scripts/lib/bootstrap-phases.sh.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 22
+      - run: npm ci
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - name: Build & sign platform-ops binaries
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          # arm64 cross-build: inject the (arch-independent) SEA blob into a
+          # downloaded target-arch Node runtime. That runtime IS the binary we
+          # ship + cosign-sign, so verify its integrity against Node's official
+          # SHA256 manifest (TLS-authenticated nodejs.org) BEFORE extracting —
+          # the cosign signature only attests the output, never its inputs.
+          # (Follow-up hardening: GPG-verify SHASUMS256.txt.asc against Node's
+          # release keyset for full provenance.)
+          NODE_VER="$(node -p 'process.version')"
+          TARBALL="node-${NODE_VER}-linux-arm64.tar.xz"
+          curl -fsSL "https://nodejs.org/dist/${NODE_VER}/${TARBALL}" -o "/tmp/${TARBALL}"
+          curl -fsSL "https://nodejs.org/dist/${NODE_VER}/SHASUMS256.txt" -o /tmp/SHASUMS256.txt
+          ( cd /tmp && grep " ${TARBALL}\$" SHASUMS256.txt | sha256sum -c - )
+          mkdir -p /tmp/node-arm64 && tar -xJf "/tmp/${TARBALL}" -C /tmp/node-arm64 --strip-components=1
+          ./scripts/build-platform-ops.sh --version "$VERSION" --arch amd64
+          ./scripts/build-platform-ops.sh --version "$VERSION" --arch arm64 --node-binary /tmp/node-arm64/bin/node
+          if [ -n "${COSIGN_PRIVATE_KEY:-}" ]; then
+            # Sign BOTH the canonical `insula-linux-<arch>` (ADR-055) and the
+            # legacy `platform-ops-linux-<arch>` (kept so a not-yet-migrated
+            # node's old self-upgrade/bootstrap can still fetch + verify).
+            for name in insula platform-ops; do
+              for a in amd64 arm64; do
+                cosign sign-blob --key env://COSIGN_PRIVATE_KEY --tlog-upload=false --yes \
+                  "dist-platform-ops/${name}-linux-${a}" > "dist-platform-ops/${name}-linux-${a}.sig"
+              done
+            done
+            echo "platform-ops: signed insula + platform-ops (amd64 + arm64)"
+          else
+            echo "::warning::COSIGN_PRIVATE_KEY not set — uploading UNSIGNED binaries; bootstrap auto-install stays dormant (fail-closed)."
+          fi
+
+      # R49: the release's k8s/ tree as a signed OCI artifact (about 0.4 MB). A
+      # cluster switched to it pulls it by the digest the signed manifest below
+      # names, and Flux verifies this signature against the platform's key before
+      # anything is applied, so a moved tag or a forged artifact is never applied.
+      # Signed offline like everything else here (--tlog-upload=false). The flux
+      # CLI is the version bootstrap.sh installs, checked against its checksums.
+      - name: Push & sign the manifests artifact
+        id: manifests
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          FLUX_VERSION="$(sed -n 's/^FLUX_VERSION="\([0-9.]*\)"$/\1/p' scripts/bootstrap.sh)"
+          [ -n "$FLUX_VERSION" ] || { echo "::error::FLUX_VERSION not found in scripts/bootstrap.sh"; exit 1; }
+          FLUX_DL="$RUNNER_TEMP/flux-dl"
+          mkdir -p "$FLUX_DL" "$RUNNER_TEMP/bin"
+          base="https://github.com/fluxcd/flux2/releases/download/v${FLUX_VERSION}"
+          curl -fsSL -o "$FLUX_DL/flux.tar.gz" "${base}/flux_${FLUX_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$FLUX_DL/checksums.txt" "${base}/flux_${FLUX_VERSION}_checksums.txt"
+          want="$(awk -v f="flux_${FLUX_VERSION}_linux_amd64.tar.gz" '$2 == f { print $1 }' "$FLUX_DL/checksums.txt")"
+          echo "${want}  $FLUX_DL/flux.tar.gz" | sha256sum -c -
+          tar -xzf "$FLUX_DL/flux.tar.gz" -C "$RUNNER_TEMP/bin" flux
+
+          # Exactly the tagged tree, with k8s/ at the artifact root so the
+          # Kustomization's path (./k8s/overlays/<env>) is the same as from git.
+          TREE="$RUNNER_TEMP/manifests-tree"
+          mkdir -p "$TREE"
+          git archive "${GITHUB_REF_NAME}" k8s | tar -x -C "$TREE"
+          # The cluster sees only this tree: an overlay that reaches outside k8s/
+          # must fail the release here, not the apply on every cluster.
+          for overlay in production staging; do
+            kubectl kustomize "$TREE/k8s/overlays/${overlay}" > /dev/null \
+              || { echo "::error::k8s/overlays/${overlay} does not render from k8s/ alone"; exit 1; }
+          done
+          REPO="$(printf '%s/platform-manifests' "$IMAGE_PREFIX" | tr '[:upper:]' '[:lower:]')"
+          COMMIT="$(git rev-parse "${GITHUB_REF_NAME}^{commit}")"
+          "$RUNNER_TEMP/bin/flux" push artifact "oci://${REPO}:${GITHUB_REF_NAME}" \
+            --path="$TREE" \
+            --source="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --revision="${GITHUB_REF_NAME}@sha1:${COMMIT}" \
+            --output json > "$RUNNER_TEMP/manifests-push.json"
+          DIGEST="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"])' "$RUNNER_TEMP/manifests-push.json")"
+          if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::error::flux push returned no digest: $(head -c 500 "$RUNNER_TEMP/manifests-push.json")"
+            exit 1
+          fi
+          echo "manifests artifact: ${REPO}@${DIGEST}"
+          if [ -n "${COSIGN_PRIVATE_KEY:-}" ]; then
+            cosign sign --key env://COSIGN_PRIVATE_KEY --tlog-upload=false --yes "${REPO}@${DIGEST}"
+            echo "manifests artifact: signed"
+          else
+            echo "::warning::COSIGN_PRIVATE_KEY not set — the manifests artifact is UNSIGNED; a cluster's OCI source refuses it (fail-closed)."
+          fi
+
+          # A cluster pulls it without credentials. GHCR creates a new package
+          # private, so the first release that publishes it needs its visibility
+          # set to public once (Package settings → Change visibility).
+          name="${REPO#ghcr.io/}"
+          token="$(curl -fsS "https://ghcr.io/token?scope=repository:${name}:pull" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' || true)"
+          if ! curl -fsS -o /dev/null -H "Authorization: Bearer ${token}" \
+               -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+               "https://ghcr.io/v2/${name}/manifests/${DIGEST}"; then
+            echo "::warning::${REPO} is not pullable without credentials — set the package's visibility to public, or clusters cannot switch to (or upgrade on) the signed manifests source."
+          fi
+          {
+            echo "repository=${REPO}"
+            echo "digest=${DIGEST}"
+          } >> "$GITHUB_OUTPUT"
+
+      # W11 version-poller trust artifact: a tiny cosign-signed manifest naming
+      # the released version + image refs. The in-cluster poller downloads THIS
+      # (a few hundred bytes — never the 120 MB binaries) and verifies the
+      # signature with pure Node crypto against the pinned platform/cosign.pub
+      # before it will ever surface `available_version`. Signed ONLY when
+      # COSIGN_PRIVATE_KEY is set — same fail-closed posture as the binaries, so
+      # an unsigned release is refused by the poller (never auto-trusted).
+      - name: Build & sign release manifest (version-poller trust artifact)
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          VERSION: ${{ steps.version.outputs.version }}
+          MANIFESTS_REPOSITORY: ${{ steps.manifests.outputs.repository }}
+          MANIFESTS_DIGEST: ${{ steps.manifests.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          # What an upgrade from each earlier release restarts beside the platform's own
+          # services — the mail server, webmail, the database… — for the upgrade review's
+          # "What will be interrupted". Renders this tag's production overlay and each
+          # earlier tag's with the runner's kubectl kustomize (fetch-depth 0 above brings
+          # the tags). Fails the release if this tag's own overlay does not render.
+          python3 scripts/release-workload-changes.py --version "$VERSION" > "$RUNNER_TEMP/workload-changes.json"
+          # R49 P2: the commit this tag names, recorded in the signed manifest. What
+          # a switched cluster applies is pinned by the manifests artifact's digest
+          # (`artifacts` below; docs/roadmap/CONFIGURABLE_RELEASE_SOURCE.md §3).
+          RELEASE_COMMIT="$(git rev-parse "${GITHUB_REF_NAME}^{commit}")"
+          export RELEASE_COMMIT
+          # Build the JSON with python (no heredoc-whitespace pitfalls). The
+          # `version` field MUST equal the tag (the poller binds them) — it's the
+          # tag-validated platform/VERSION, so they match by construction.
+          python3 - > dist-release/release-manifest.json <<'PY'
+          import json, os, datetime, re, sys
+          v = os.environ["VERSION"]
+          pfx = os.environ["IMAGE_PREFIX"]
+
+          # `breaking` drives the W13 auto-upgrade short-circuit: the poller
+          # persists it as `available_breaking`, and upgrade-planner refuses to
+          # AUTO-apply a breaking release (operator must apply it manually).
+          # The CHANGELOG's `### BREAKING` heading is the definition of record
+          # (see the CHANGELOG header + cut-release.sh --breaking), so derive it
+          # from this version's section rather than carrying a second source of
+          # truth. Until 2026-08-26 this field was never emitted at all, which
+          # made the whole gate dead code — every release looked non-breaking.
+          section = re.search(
+              r"^## \[" + re.escape(v) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              open("CHANGELOG.md", encoding="utf-8").read(), re.S | re.M,
+          )
+          if section is None:
+              print(f"release-manifest: no CHANGELOG section for {v}", file=sys.stderr)
+              raise SystemExit(1)
+          breaking = bool(re.search(r"^#{3,4} +BREAKING", section.group(1), re.M | re.I))
+
+          # What the release brings (ADR-064 §6): every host-migration with its
+          # phase and one-line description, and the database / platform
+          # migrations it carries. The cluster diffs these against its own
+          # ledgers and the nodes' reports to show the upgrade review "what
+          # changes". Signed with the rest of the manifest.
+          import glob
+          def header(lines, name):
+              for line in lines:
+                  m = re.match(r"^#\s*" + name + r":\s*(.+?)\s*$", line)
+                  if m:
+                      return m.group(1)
+              return None
+          host_migrations = []
+          for path in sorted(glob.glob("platform/host-migrations/*/*.sh")):
+              rel = os.path.relpath(path, "platform/host-migrations")
+              lines = open(path, encoding="utf-8").read().split("\n")[:40]
+              phase = (header(lines, "phase") or "before-services").split()[0].lower()
+              slug = re.sub(r"^\d{4}-", "", os.path.basename(path)[:-3]).replace("-", " ")
+              desc = header(lines, "description") or slug.capitalize()
+              if len(desc) < 10:  # the manifest schema's floor — a short slug still reads
+                  desc = f"Host change: {desc}"
+              # What it interrupts on a node (`# interrupts:`): the review says
+              # sites go unreachable through a node only for a release whose
+              # host changes restart its ingress. Absent = none; a value the
+              # schema refuses would void the whole manifest on every cluster,
+              # so it stops the release here instead (ci-host-migrations-check.sh
+              # refuses it first).
+              interrupts = (header(lines, "interrupts") or "none").split()[0].lower()
+              if interrupts not in ("ingress", "none"):
+                  raise SystemExit(f"{rel}: '# interrupts: {interrupts}' must be 'ingress' or 'none'")
+              host_migrations.append({"key": rel, "phase": phase, "description": desc[:200], "interrupts": interrupts})
+          # ADR-064 §8: the k3s version this release's bootstrap pins — the
+          # target of the review's opt-in Kubernetes step.
+          k3s_pin = re.search(r'^K3S_VERSION="(v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+)"', open("scripts/bootstrap.sh", encoding="utf-8").read(), re.M)
+          sql_migrations = sorted(os.path.basename(p) for p in glob.glob("backend/src/db/migrations/*.sql"))
+          platform_migrations = sorted(
+              os.path.basename(p)[:-3] for p in glob.glob("backend/src/modules/platform-upgrades/migrations/[0-9]*.ts")
+              if not p.endswith(".test.ts"))
+
+          # R49 P2: the SHA-256 of every file this release publishes beside the
+          # manifest. A signature says the platform's key signed some bytes, not
+          # which release they belong to; these name the exact files, so a mirror
+          # cannot serve another release's binary or an edited join script under
+          # this tag. Hosts, `insula release mirror` and the join check them.
+          import hashlib
+          def file_sha256(path):
+              digest = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+          published = {f"{name}-linux-{arch}": f"dist-platform-ops/{name}-linux-{arch}"
+                       for name in ("insula", "platform-ops") for arch in ("amd64", "arm64")}
+          published["join-node.sh"] = "scripts/join-node.sh"
+          assets = {name: {"sha256": file_sha256(path)} for name, path in sorted(published.items())}
+          commit = os.environ["RELEASE_COMMIT"]
+          if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+              raise SystemExit(f"release-manifest: {commit!r} is not a commit id")
+          # R49: where this release's k8s/ artifact lives and its digest. A
+          # cluster's upgrade pins its OCI source to exactly this digest.
+          manifests = {"repository": os.environ["MANIFESTS_REPOSITORY"], "digest": os.environ["MANIFESTS_DIGEST"]}
+          if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)+", manifests["repository"]):
+              raise SystemExit(f"release-manifest: {manifests['repository']!r} is not a registry repository")
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", manifests["digest"]):
+              raise SystemExit(f"release-manifest: {manifests['digest']!r} is not a sha256 digest")
+
+          print(json.dumps({
+              "version": v,
+              "images": {
+                  "backend": f"{pfx}/backend:{v}",
+                  "adminPanel": f"{pfx}/admin-panel:{v}",
+                  "tenantPanel": f"{pfx}/tenant-panel:{v}",
+              },
+              "breaking": breaking,
+              "releasedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "hostMigrations": host_migrations,
+              "migrations": {"sql": sql_migrations, "platform": platform_migrations},
+              "kubernetes": {"k3s": k3s_pin.group(1)} if k3s_pin else None,
+              "workloadChanges": json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "workload-changes.json"), encoding="utf-8")),
+              "commit": commit,
+              "assets": assets,
+              "artifacts": {"platform-manifests": manifests},
+          }, separators=(",", ":")))
+          PY
+          echo "manifest: $(head -c 4000 dist-release/release-manifest.json)…"
+          if [ -n "${COSIGN_PRIVATE_KEY:-}" ]; then
+            cosign sign-blob --key env://COSIGN_PRIVATE_KEY --tlog-upload=false --yes \
+              dist-release/release-manifest.json > dist-release/release-manifest.json.sig
+            echo "release-manifest: signed"
+          else
+            echo "::warning::COSIGN_PRIVATE_KEY not set — release-manifest.json uploaded UNSIGNED; the version-poller will refuse it (fail-closed)."
+          fi
+
+      # Release notes = the matching CHANGELOG section (curated by cut-release.sh),
+      # not auto-generated commit logs.
+      - name: Extract release notes from CHANGELOG
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          # Literal prefix match (index, not regex) so the version's dots are not
+          # treated as wildcards — `## [2026.6.1]` must not match `## [2026.6.10]`.
+          awk -v v="$VERSION" '
+            index($0, "## [" v "]") == 1 {f=1; next}
+            f && /^## \[/ {f=0}
+            f {print}
+          ' CHANGELOG.md > RELEASE_NOTES.md
+          if [ ! -s RELEASE_NOTES.md ]; then
+            echo "::warning::no CHANGELOG section for ${VERSION}"
+            printf 'Release %s\n' "$GITHUB_REF_NAME" > RELEASE_NOTES.md
+          fi
+
+      # Create GitHub Release (with the platform-ops binaries + signatures as
+      # assets; .sig files are absent when unsigned → don't fail on unmatched).
+      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+        with:
+          body_path: RELEASE_NOTES.md
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: false
+          files: |
+            dist-platform-ops/insula-linux-amd64
+            dist-platform-ops/insula-linux-amd64.sig
+            dist-platform-ops/insula-linux-arm64
+            dist-platform-ops/insula-linux-arm64.sig
+            dist-platform-ops/platform-ops-linux-amd64
+            dist-platform-ops/platform-ops-linux-amd64.sig
+            dist-platform-ops/platform-ops-linux-arm64
+            dist-platform-ops/platform-ops-linux-arm64.sig
+            dist-release/release-manifest.json
+            dist-release/release-manifest.json.sig
+            scripts/join-node.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # After the release publishes, reconcile the `development` branch's CHANGELOG
+  # so it isn't left carrying the just-released content under [Unreleased] with
+  # no [version] section (ADR-053: cut-release promotes the CHANGELOG on `main`
+  # only). Idempotent — a no-op once synced. Only CHANGELOG.md changes, so this
+  # push does not (and must not) re-trigger build-deploy.
+  sync-development-changelog:
+    needs: build-and-release
+    runs-on: ubuntu-latest
+    # Skip prereleases: an -rc.N tag does not promote a stable [version] section.
+    if: ${{ !contains(github.ref_name, '-') }}
+    permissions:
+      contents: write
+    concurrency:
+      group: sync-development-changelog
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: development
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Reconcile development CHANGELOG against the release tag
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" 2>/dev/null || true
+          rc=0
+          ./scripts/sync-development-changelog.sh --tag "${GITHUB_REF_NAME}" --write || rc=$?
+          if [ "$rc" = "2" ]; then echo "CHANGELOG already in sync — nothing to push."; exit 0; fi
+          if [ "$rc" != "0" ]; then echo "::error::sync-development-changelog failed (rc=$rc)"; exit 1; fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md
+          git commit -m "docs(changelog): sync development with ${GITHUB_REF_NAME} release [skip ci]"
+          # Concurrency-safe push: rebase onto the latest development before pushing.
+          for attempt in 1 2 3 4 5; do
+            if git push origin HEAD:development; then echo "pushed."; exit 0; fi
+            echo "push rejected (attempt $attempt) — rebasing onto development…"
+            git fetch origin development
+            git rebase origin/development || { echo "::error::rebase conflict syncing CHANGELOG"; exit 1; }
+          done
+          echo "::error::could not push CHANGELOG sync after retries"; exit 1
+
+  sync-development-version:
+    needs: build-and-release
+    runs-on: ubuntu-latest
+    # No `if:` guard here on purpose — sync-development-version.sh owns the
+    # stable-only rule (an RC would compose to `<VERSION>-rc.N-<sha>`, which the
+    # backend's version regex rejects) and exits 2 for a prerelease. One place
+    # to state the rule, and it has a test.
+    permissions:
+      contents: write
+    concurrency:
+      group: sync-development-version
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: development
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Bring development's platform/VERSION up to the released tag
+        run: |
+          set -euo pipefail
+          rc=0
+          ./scripts/sync-development-version.sh --tag "${GITHUB_REF_NAME}" --write || rc=$?
+          if [ "$rc" = "2" ]; then echo "platform/VERSION already in sync — nothing to push."; exit 0; fi
+          if [ "$rc" != "0" ]; then echo "::error::sync-development-version failed (rc=$rc)"; exit 1; fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add platform/VERSION
+          git commit -m "chore(release): sync development platform/VERSION with ${GITHUB_REF_NAME} [skip ci]"
+          # Concurrency-safe push: rebase onto the latest development before pushing.
+          for attempt in 1 2 3 4 5; do
+            if git push origin HEAD:development; then echo "pushed."; exit 0; fi
+            echo "push rejected (attempt $attempt) — rebasing onto development…"
+            git fetch origin development
+            git rebase origin/development || { echo "::error::rebase conflict syncing platform/VERSION"; exit 1; }
+          done
+          echo "::error::could not push platform/VERSION sync after retries"; exit 1

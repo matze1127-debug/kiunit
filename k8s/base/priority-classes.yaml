@@ -1,0 +1,112 @@
+# Cluster-wide PriorityClasses for the multi-tenant platform.
+#
+# Four classes implement the tiered eviction/placement model
+# (ascending: tenants are ALWAYS evicted before platform workloads —
+# operator decision; pairs with the kubelet
+# eviction-hard=memory.available<256Mi drop-in from bootstrap
+# configure_memory_protection / host-migration 2026.7.2/0001):
+#
+#   tenant-default            (priority 0, globalDefault=true)
+#     Default for every Pod that doesn't set priorityClassName explicitly.
+#     The per-tenant ResourceQuota counts these Pods.
+#
+#   platform-tenant-overhead  (priority 100)
+#     For platform-managed Pods that LIVE IN a tenant namespace because
+#     they need to mount a tenant PVC (file-manager). Tenant ResourceQuota
+#     EXEMPTS this class via scopeSelector — eliminates the previous
+#     SYSTEM_CPU_RESERVE/SYSTEM_MEMORY_RESERVE padding.
+#     Priority > tenant-default so file-manager survives cluster
+#     contention before tenant pods are evicted.
+#
+#   platform-storage-ops      (priority 1000)
+#     For storage-lifecycle Jobs (fsck / snapshot / restore) and other
+#     short-lived recovery operations that run in `platform-tenant-ops`
+#     namespace. Above tenant tiers because these are recovery
+#     actions — losing them mid-flight risks data integrity.
+#
+#   platform-maintenance      (priority 9000)
+#     Scheduled maintenance work: every CronJob-spawned Pod (backups,
+#     snapshots, reconcilers, pollers). One rank BELOW platform-critical,
+#     well above every tenant tier.
+#
+#     Why a separate class rather than leaving CronJobs on
+#     platform-critical: under real memory pressure the kubelet evicts by
+#     ascending priority, and a backup Job losing its slot is cheaper than
+#     the API or the mail server losing theirs. A CronJob re-runs on its
+#     next tick. So maintenance should rank below services — but still
+#     above tenants, because platform work must never be blocked by a
+#     tenant workload.
+#
+#     ★ preemptionPolicy stays PreemptLowerPriority — deliberately.
+#     `Never` was considered and rejected: it would let a running tenant
+#     pod indefinitely block platform maintenance on a node whose CPU is
+#     fully RESERVED, inverting the very hierarchy these classes exist to
+#     express. Routine preemption is a symptom of an impossible ledger,
+#     not of the policy: on a measured production cluster, tenant plans summed
+#     to 8.9 cores of CPU ceiling on a node with 7.5 allocatable and 2.6 already
+#     held by platform pods — 1.8x oversold, with no admission control on the
+#     tenant-create/plan-assign path. Fix the ledger and preemption goes
+#     back to being the rare safety valve it is meant to be. Do not
+#     re-litigate this by weakening the policy.
+#
+#   platform-critical         (priority 10000)
+#     The platform's long-running system workloads (platform-api,
+#     panels, CNPG system-db, mail, webmail, monitoring, …). Without
+#     this they fell to tenant-default (globalDefault) priority 0 and
+#     ranked EQUAL to tenant pods in kubelet eviction. Assigned by
+#     blanket kustomize patches (base + production overlay) on
+#     Deployments/StatefulSets/CronJobs; host-agent DaemonSets keep
+#     their explicit system-node-critical (2e9) and are deliberately
+#     NOT blanket-patched. Kubelet eviction ranks exceeds-requests
+#     pods by ascending priority, so tenant pods (0/100) always go
+#     first. Above platform-storage-ops: a storage Job is retryable,
+#     the API/DB spine is not.
+#
+# Cluster-system / node-critical Pods retain their own existing
+# PriorityClasses (system-cluster-critical 2_000_000_000 etc.); those
+# are unaffected by globalDefault since K8s only applies the default
+# when priorityClassName is unset.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: tenant-default
+value: 0
+globalDefault: true
+description: "Default priority for tenant workloads. Counts against the tenant ResourceQuota."
+preemptionPolicy: PreemptLowerPriority
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: platform-tenant-overhead
+value: 100
+globalDefault: false
+description: "Platform-managed Pods running inside a tenant namespace (file-manager etc.). Exempt from client ResourceQuota."
+preemptionPolicy: PreemptLowerPriority
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: platform-storage-ops
+value: 1000
+globalDefault: false
+description: "Short-lived storage-lifecycle Jobs (fsck / snapshot / restore) running in the platform-tenant-ops namespace."
+preemptionPolicy: PreemptLowerPriority
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: platform-maintenance
+value: 9000
+globalDefault: false
+description: "Scheduled maintenance Pods (CronJob-spawned backups, snapshots, reconcilers). One rank below platform-critical for kubelet eviction; still outranks every tenant workload."
+preemptionPolicy: PreemptLowerPriority
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: platform-critical
+value: 10000
+globalDefault: false
+description: "Insula platform system workloads. Evicted only after every tenant-tier pod; below system-node-critical host agents."
+preemptionPolicy: PreemptLowerPriority

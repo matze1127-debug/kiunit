@@ -1,0 +1,89 @@
+# Cut 3: production overlay for Stalwart 0.16.
+#
+# Production cutover from v015 to v016 follows the same path staging
+# took (scripts/cutover-stalwart-v015-to-v016.sh). When operator is
+# ready to cut over production, run the script with --force after
+# uncommenting this overlay in the production kustomization.yaml.
+#
+# Differences from base:
+#   1. No externalIPs patch — production runs on multi-node clusters
+#      with a real LoadBalancer (MetalLB or hetzner-cloud-controller),
+#      so the base Service type=LoadBalancer is correct.
+#   2. ingress-mgmt: hardcode letsencrypt-prod-http01 cert-issuer +
+#      auth-signin redirect (matches staging pattern; same reasoning:
+#      ${CLUSTER_ISSUER_NAME} isn't in platform-cluster-config).
+#   3. Reloader watches the prod TLS cert Secret (rolled by cert-manager
+#      on LE renewal) so a pod restart picks up the new chain.
+#
+# Notes for the cutover operator:
+#   - Phase 1 (RocksDB): mail-pg CNPG cluster and mail-pg-app-credentials
+#     Secret are no longer required. Stalwart uses embedded RocksDB.
+#   - stalwart-admin-creds + platform-stalwart-creds (mirror) are
+#     operator-bootstrapped — see scripts/bootstrap.sh.
+#   - The bootstrap Job (stalwart-bootstrap) is suspend:true in
+#     base; bootstrap.sh unsuspends it after rendering the plan.
+
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: mail
+
+resources:
+  - ../../../base/stalwart-mail
+
+patches:
+  # Hardcode cert-issuer + per-environment Secret name (no
+  # ${CLUSTER_ISSUER_NAME} substitution from platform-cluster-config —
+  # only DOMAIN is exposed there). Same shape as staging overlay's
+  # patches. Auth-signin URL is no longer needed — the admin-auth-cookie
+  # Middleware (chosen by the overlay's admin-auth-gate-cookie component)
+  # carries the verify endpoint; the redirect-to-login flow is owned by
+  # platform-api on a 401 response.
+  - patch: |
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: stalwart-webadmin
+        namespace: mail
+      spec:
+        secretName: stalwart-webadmin-prod-tls
+        issuerRef:
+          name: "${CLUSTER_ISSUER_NAME}"
+          kind: ClusterIssuer
+          group: cert-manager.io
+    target:
+      group: cert-manager.io
+      version: v1
+      kind: Certificate
+      name: stalwart-webadmin
+
+  - patch: |
+      apiVersion: traefik.io/v1alpha1
+      kind: IngressRoute
+      metadata:
+        name: stalwart-webadmin
+        namespace: mail
+      spec:
+        tls:
+          secretName: stalwart-webadmin-prod-tls
+    target:
+      group: traefik.io
+      version: v1alpha1
+      kind: IngressRoute
+      name: stalwart-webadmin
+
+  # Reloader: roll the Deployment when the LE-prod TLS cert is renewed.
+  # Phase 1 (RocksDB): mail-pg-app-credentials removed from the list.
+  # The base already watches stalwart-admin-creds,stalwart-snapshot-restic-repo.
+  # This overlay appends stalwart-webadmin-prod-tls (LE cert renewal).
+  - patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: stalwart-mail
+        namespace: mail
+        annotations:
+          secret.reloader.stakater.com/reload: "stalwart-admin-creds,stalwart-snapshot-restic-repo,stalwart-webadmin-prod-tls"
+    target:
+      kind: Deployment
+      name: stalwart-mail

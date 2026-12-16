@@ -1,0 +1,586 @@
+# ClusterRole: platform-admin — full access to platform and hosting namespaces
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: platform-admin
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces", "pods", "services", "configmaps", "secrets", "persistentvolumeclaims"]
+    verbs: ["*"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "replicasets", "daemonsets"]
+    verbs: ["*"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "networkpolicies"]
+    verbs: ["*"]
+  # Traefik migration: the system-settings/ingress-reconciler,
+  # ingress-routes/traefik-apply helpers, mtls-providers, oidc/ingress-
+  # proxy-manager, tenant-provisioner, tenant-lifecycle/ingress-suspend,
+  # private-workers/reconciler, domains/k8s-ingress, and ingress-auth/
+  # reconciler create / get / replace IngressRoute + Middleware CRDs via
+  # the kubernetes-client CustomObjectsApi. Without this rule the
+  # reconcilers 403 on every call and no admin/tenant/api/tenant
+  # IngressRoute is ever created — the cluster bootstraps but every
+  # route 404s through Traefik. Phase 2 of the migration added the
+  # emission code; the matching RBAC slipped through.
+  - apiGroups: ["traefik.io"]
+    resources: ["ingressroutes", "middlewares", "tlsoptions"]
+    verbs: ["*"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["*"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates", "issuers", "clusterissuers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+# ClusterRole: platform-api — for the management API service account
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: platform-api
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  # limitranges (ADR-062): the tier model gives every tenant container a CPU
+  # request and a burst ceiling from a namespace LimitRange. Without this the
+  # migration fails at its FIRST step with a 403 — found by the DEV end-to-end
+  # run, not by any unit test, because the k8s client is mocked in those.
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps", "persistentvolumeclaims", "resourcequotas", "limitranges"]
+    verbs: ["*"]
+  # Secrets: explicit verbs, never `*`. No `watch` (nothing in platform-api
+  # watches a Secret — no informer, no Watch) and no `deletecollection`
+  # (nothing deletes Secrets in bulk). `list` is still cluster-wide: the
+  # secrets bundle export + coverage audit list every namespace, tenant bundle
+  # export and custom deployments list tenant namespaces.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+  # Cluster-scoped PV access — listing is needed for storage inventory,
+  # delete for the deprovision flow's Released-PV cleanup
+  # (tenant SC reclaimPolicy=Retain leaves PVs around after PVC delete;
+  # the deprovision step purges them so re-provisioning doesn't conflict),
+  # patch for the canonical-label mirror tick (storage-policy advisor
+  # mirrors platform/role,owner,canonical-name from PVC → bound PV so
+  # `kubectl get pv -L platform/role` is meaningful — see
+  # backend/src/modules/platform-storage-policy/pvc-pv-mirror.ts).
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "watch", "patch", "delete"]
+  # Subresource: pod logs (used by deployments/routes.ts and waf-log-scraper)
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get", "list"]
+  # EndpointSlices — read-only, for the node-outage banner's "is this platform
+  # service actually reachable?" check (tenant-health/collect.ts). A pod on a
+  # NotReady node keeps reporting Running while its endpoint is marked
+  # not-ready, so the EndpointSlice is the only honest source for what traffic
+  # still reaches. Cluster-scoped because the watched services live outside the
+  # platform namespace (cnpg-system).
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list"]
+  # Read-only: a ReplicaSet's ReplicaFailure condition says why Kubernetes
+  # cannot CREATE a pod (exceeded quota, LimitRange, Pod Security) and since
+  # when. custom-deployments/reconcile.ts reads it to tell a passing refusal
+  # from one that needs the operator. Without this rule every read 403'd and
+  # the reconciler fell back to FailedCreate events, whose start time is the
+  # FIRST refusal Kubernetes merged into the event (kept for an hour): a
+  # second refusal within that hour was reported failed at once. Never
+  # written: Deployments own their ReplicaSets.
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list"]
+  # Subresource: pods/exec — used directly by SQL Manager (kubectl exec into
+  # DB pods to run queries) and indirectly via RBAC privilege-escalation
+  # prevention (platform-api must hold any permission it grants to
+  # sub-roles like sftp-gateway's file-manager role). @kubernetes/tenant-node
+  # v1 establishes the exec channel via a WebSocket GET, so `get` is also
+  # required alongside `create`.
+  # Cluster-wide here only because tenant namespaces are created at runtime;
+  # the namespaces it actually reaches are limited at admission by
+  # platform-api-guardrails/pods-exec-scope.yaml (tenant, platform, mail, traefik,
+  # crowdsec, platform-system).
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["get", "create"]
+  # Subresource: services/proxy — used by the File Manager proxy path
+  # (backend hits the apiserver at /api/v1/namespaces/<ns>/services/
+  # <svc>:<port>/proxy/<fm-endpoint> to reach the tenant's file-manager
+  # sidecar). K8s treats subresources as distinct resources for RBAC, so
+  # the wildcard on top-level `services` above does NOT grant this. As
+  # with pods/exec, the apiserver uses GET for read operations and
+  # POST/create for write operations, so both verbs are required.
+  - apiGroups: [""]
+    resources: ["services/proxy"]
+    verbs: ["get", "create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["*"]
+  # Subresource: deployment + statefulset scale.
+  # - deployments/scale: used by k8s-deployer for replicas patch.
+  # - statefulsets/scale: used by system-snapshots restore orchestrator
+  #   to scale a StatefulSet to 0 (detach Longhorn volume), revert, and
+  #   scale back. K8s treats subresources as distinct for RBAC, so the
+  #   `statefulsets` wildcard verb above does NOT grant this.
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale", "statefulsets/scale"]
+    verbs: ["get", "update", "patch"]
+  # DaemonSets — full CRUD for the mail-HA `stalwart-haproxy` lifecycle.
+  #
+  # streamline (Phase 7): the haproxy DaemonSet lifecycle
+  # moved out of Flux into platform-api. The mail port-exposure feature
+  # (backend/src/modules/mail-admin/port-exposure.ts) now CREATES the DS
+  # on flip to allServerNodes and DELETES it on flip to thisNodeOnly.
+  # That ended the SSA-vs-Flux war (PRs #43–#45) but requires create +
+  # delete RBAC. Without these verbs the PATCH /admin/mail/port-exposure
+  # endpoint returns:
+  #   MAIL_HAPROXY_DS_CREATE_FAILED — when flipping to allServerNodes
+  #   MAIL_HAPROXY_DS_DELETE_FAILED — when flipping to thisNodeOnly
+  # both with embedded "forbidden" from kube-apiserver. get/list/watch
+  # are still needed by GET /admin/mail/port-exposure for status reads.
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "networkpolicies"]
+    verbs: ["*"]
+  # Traefik migration: the system-settings/ingress-reconciler,
+  # ingress-routes/traefik-apply helpers, mtls-providers, oidc/ingress-
+  # proxy-manager, tenant-provisioner, tenant-lifecycle/ingress-suspend,
+  # private-workers/reconciler, domains/k8s-ingress, and ingress-auth/
+  # reconciler create / get / replace IngressRoute + Middleware CRDs via
+  # the kubernetes-client CustomObjectsApi. Without this rule the
+  # reconcilers 403 on every call and no admin/tenant/api/tenant
+  # IngressRoute is ever created — the cluster bootstraps but every
+  # route 404s through Traefik. Phase 2 of the migration added the
+  # emission code; the matching RBAC slipped through.
+  - apiGroups: ["traefik.io"]
+    resources: ["ingressroutes", "middlewares", "tlsoptions"]
+    verbs: ["*"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["*"]
+  # SFTP gateway exec Role/RoleBinding provisioning (file-manager/k8s-lifecycle.ts)
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  # Phase 4 cluster-scoped-refs-cleanup hook: lists ClusterRoleBindings
+  # cluster-wide and deletes those whose subjects[*].namespace points
+  # at a deleted tenant namespace (e.g. SFTP gateway per-tenant SAs
+  # that were granted CRBs for impersonation). Without this the hook
+  # surfaces a 403 retry envelope and orphan CRBs accumulate forever.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterrolebindings"]
+    verbs: ["get", "list", "delete"]
+  # Metrics via metrics-server.
+  #
+  # `nodes` is listed alongside `pods` because the operator console reads
+  # per-node CPU and memory USAGE, and the pod subject does not cover it:
+  # metrics.k8s.io/nodes is a separate, cluster-scoped resource. Without it the
+  # read returns 403 and every capacity tile reports usage as unknown while
+  # still showing commitment — which is how the dashboard shipped reading
+  # "0.00 cores in use" on a busy cluster.
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods", "nodes"]
+    verbs: ["get", "list"]
+  # Node awareness: list/get for health checks and M1 node pinning,
+  # plus patch so the admin API can update platform-managed labels
+  # (node-role, host-tenant-workloads, ingress-mode) + taints
+  # (server-only). `delete` is required for the M-NS-1 Drain-then-
+  # Delete flow which removes a node from k8s after a successful drain.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch", "patch", "delete"]
+  # Subresource: nodes/proxy — used by getClientStoragePlacement to
+  # query each node's kubelet `/stats/summary` endpoint for filesystem-
+  # level usedBytes per PVC. Without this the API call silently falls
+  # back to 0 and the storage table reports user-data usage as empty.
+  - apiGroups: [""]
+    resources: ["nodes/proxy"]
+    verbs: ["get"]
+  # M-NS-1: drain endpoint creates Eviction subresource objects.
+  # Eviction is treated as a distinct subresource for RBAC even
+  # though pods/* is already wildcarded above (the API server
+  # checks "pods/eviction" specifically).
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
+  # CSINode resources surface which CSI drivers each node has registered
+  # (cluster-health/service.ts uses listCSINode to flag nodes whose
+  # Longhorn CSI plugin never finished registration). Built-in
+  # storage.k8s.io/v1 — must be granted explicitly because the wildcard
+  # on core "" group does not cover the storage API group.
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["csinodes"]
+    verbs: ["get", "list", "watch"]
+  # storageclasses (cluster-scope): mail-admin/mail-pvc.ts reads the
+  # PVC's bound StorageClass to check allowVolumeExpansion before
+  # accepting an online resize. Read-only — no need for write verbs.
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get", "list", "watch"]
+  # Phase 2c: the backend `certificates` module creates and manages
+  # cert-manager Certificate CRs in customer namespaces. Issuers stay
+  # read-only (operators provision them via k8s/base/cert-manager/) so the
+  # backend can validate the selected issuer exists, but cannot modify them.
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["issuers"]
+    verbs: ["get", "list", "watch"]
+  # ACME Orders and Challenges — READ + DELETE, no create/update.
+  #
+  # cert-manager owns their lifecycle; the backend only needs to see why an
+  # order is stuck and to delete a Challenge that has wedged. A wedged
+  # challenge holds cert-manager's one-per-(dnsName,type) slot indefinitely and
+  # blocks every later challenge for that name, so deleting it is the only
+  # recovery — cert-manager recreates it from the Order.
+  #
+  # Without this grant the API returns 403 and the whole self-heal path reads
+  # as "no challenges exist", which is indistinguishable from a healthy
+  # cluster. That is exactly how it shipped inert the first time.
+  - apiGroups: ["acme.cert-manager.io"]
+    resources: ["challenges", "orders"]
+    verbs: ["get", "list", "watch", "delete"]
+  # ClusterIssuers: read + CREATE, deliberately without update/patch/delete.
+  #
+  # ADR-058's wildcard DNS-01 ClusterIssuers cannot ship through Flux — they
+  # carry the operator's Let's Encrypt contact address, and a rendered
+  # manifest would deploy `operator@example.com`, which LE rejects. Fresh
+  # installs get them from bootstrap.sh; existing clusters from
+  # platform-migration 0009, which copies the address off the HTTP-01 issuer
+  # already on the cluster.
+  #
+  # That migration was added without this verb, so on every already-running
+  # cluster it 403'd, the migration registry HALTED on it (no later migration
+  # runs on a broken base), and `letsencrypt-prod-dns01-insula` was never
+  # created. Wildcard Certificates then referenced a ClusterIssuer that did
+  # not exist: cert-manager never created an Order, so there was no Challenge
+  # and no failure event either — the Certificate simply sat "Issuing" forever.
+  # Observed on a 2026.8.6 cluster whose wildcard cert had been pending for days.
+  #
+  # create-only keeps the original intent: the migration is create-if-absent
+  # and never overwrites, so an operator's hand-tuned issuer is still safe
+  # from the platform.
+  - apiGroups: ["cert-manager.io"]
+    resources: ["clusterissuers"]
+    verbs: ["get", "list", "watch", "create"]
+  # Phase B3: Longhorn backup-target reconciliation. The backend's
+  # backup-config module owns the admin-panel UI for defining S3 backup
+  # targets; activating one writes the `longhorn-backup-credentials`
+  # Secret into the longhorn-system namespace AND patches the
+  # BackupTarget/default CR. Keep these narrow — list/patch on the
+  # BackupTarget, get/list for read-only inventory (Phase D).
+  # engines: the node-sync reconciler removes a gone node's Longhorn node only
+  # when no replica AND no engine is left on it (nodes/longhorn-node-reap.ts).
+  - apiGroups: ["longhorn.io"]
+    resources: ["backuptargets", "backupvolumes", "backups", "snapshots", "nodes", "volumes", "recurringjobs", "replicas", "engines"]
+    verbs: ["get", "list", "watch"]
+  # The two settings of Longhorn's replica scheduler, read only. A tenant move
+  # asks beforehand whether the target node can hold the tenant's volume, by
+  # Longhorn's own rule (tenant-placement/target-capacity.ts) — and that rule
+  # is these two percentages. Without the read the check cannot be made and
+  # every move goes ahead unchecked (it says so in the log); the PITR budget
+  # preflight had been assuming 100% over-provisioning for the same reason.
+  # taint-toleration: before a server's tenants are switched off (the
+  # server-only taint), the API checks Longhorn's instance managers — which take
+  # their tolerations from this setting — would still start there
+  # (nodes/system-pods.ts). Without the read every such switch is refused.
+  # storage-reserved-percentage-for-default-disk: the disk-reserve reconciler
+  # lowers a server disk's reserve only while it is still Longhorn's default,
+  # which is this percentage of the disk (system-pod-placement/disk-reserve.ts).
+  - apiGroups: ["longhorn.io"]
+    resources: ["settings"]
+    resourceNames: ["storage-over-provisioning-percentage", "storage-minimal-available-percentage", "taint-toleration", "storage-reserved-percentage-for-default-disk"]
+    verbs: ["get"]
+  - apiGroups: ["longhorn.io"]
+    resources: ["backuptargets"]
+    verbs: ["update", "patch"]
+  # Mirror node-role label → Longhorn node tag "system" (M-NS-2).
+  # Lets the platform StorageClass restrict replicas to system servers.
+  # delete: a removed node's Longhorn Node CR, which deleting the Kubernetes
+  # node leaves behind, is removed by the node-sync reconciler
+  # (nodes/longhorn-node-reap.ts). Without it every removed node's Longhorn node
+  # lingered NotReady forever (found removing a lab worker).
+  - apiGroups: ["longhorn.io"]
+    resources: ["nodes"]
+    verbs: ["patch", "delete"]
+  # nodes/status: a node removed before its Longhorn manager synced its disk status
+  # cannot be updated at all (the webhook refuses until disk spec and status match);
+  # with the node and its manager gone, the reconciler aligns that status itself.
+  - apiGroups: ["longhorn.io"]
+    resources: ["nodes/status"]
+    verbs: ["patch"]
+  # An HA-tier volume's copy on a server set to pinned tenants only is moved
+  # off it (tenant-placement/ha-copy-fence.ts): once a new copy elsewhere is
+  # healthy, the old one is deleted BY NAME. Lowering the count instead lets
+  # Longhorn delete a copy of its own choosing, perhaps the new one.
+  - apiGroups: ["longhorn.io"]
+    resources: ["replicas"]
+    verbs: ["delete"]
+  # M13: platform-storage-policy patches volume.spec.numberOfReplicas
+  # live on Longhorn Volume CRs to switch the platform's StatefulSets
+  # (postgres, stalwart) between local (1×) and HA (3×) replication.
+  # Phase D: client deprovision deletes orphan volumes left after PV
+  # cleanup (CSI volume name == PV name; without delete, every client
+  # deletion leaks a "detached" volume that counts against
+  # storageScheduled until Longhorn refuses new replicas).
+  - apiGroups: ["longhorn.io"]
+    resources: ["volumes"]
+    verbs: ["patch", "delete"]
+  # fsck on detached volume needs to force-attach via the
+  # VolumeAttachment CR (Longhorn 1.6+ uses attachment tickets to
+  # coordinate attach/detach across competing consumers — direct
+  # Volume.spec.nodeID patches are silently cleared by the mutation
+  # webhook). The fsck flow patches a single ticket per volume:
+  #   spec.attachmentTickets["platform-fsck"] = { id, type:
+  #   'longhorn-api', nodeID, parameters: {disableFrontend:'false'} }
+  # …and clears it on completion via merge-patch with null.
+  # Data relocation (tenant-placement/relocate.ts) uses the same mechanism:
+  # an `insula-relocate` ticket attaches a stopped tenant's volume on its
+  # primary node so data locality moves the copy there; the placement
+  # reconciler lists the attachments and clears the ticket when it is done.
+  - apiGroups: ["longhorn.io"]
+    resources: ["volumeattachments"]
+    verbs: ["get", "list", "patch"]
+  # system-pod-placement patches the Calico `Installation` CR (Tigera
+  # operator-managed — direct edits to the calico-* Deployments/DaemonSets are
+  # reverted by the operator on its next reconcile) to pin Calico's control-
+  # plane components with the platform-critical priority + topology. Reconciler:
+  # backend/src/modules/system-pod-placement/scheduler.ts::reconcileCalicoInstallation.
+  # Without this the tick logs a 403 ("cannot list installations.operator.tigera.io")
+  # every cycle. `list` is required because the customObjects client lists before
+  # patching the singleton `default`.
+  - apiGroups: ["operator.tigera.io"]
+    resources: ["installations"]
+    verbs: ["get", "list", "watch", "patch"]
+  # M14: Apply HA also scales the CNPG Cluster CR. apps/deployments
+  # is already covered by the broader apps verbs:["*"] rule above.
+  # PITR adds create+delete: the auto-promote path provisions a temp
+  # cluster from a VolumeSnapshot, deletes the source, then recreates
+  # the source from the temp's snapshot.
+  - apiGroups: ["postgresql.cnpg.io"]
+    resources: ["clusters"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  # Deleting a node moves the database instances whose only copy is on it
+  # (nodes/postgres-move.ts). A primary is switched over first, the way
+  # `kubectl cnpg promote` asks for it: status.targetPrimary on the status
+  # subresource, which `clusters` alone does not cover.
+  - apiGroups: ["postgresql.cnpg.io"]
+    resources: ["clusters/status"]
+    verbs: ["patch"]
+  # Phase 4b: System Backup WAL archive enable/disable creates/patches/
+  # deletes ScheduledBackup CRs alongside the Cluster's spec.backup.
+  - apiGroups: ["postgresql.cnpg.io"]
+    resources: ["scheduledbackups"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  # Backup CRs (CNPG's record of completed base backups). Previously
+  # read-only for status surfacing — extended to include
+  # `create` for the barman-restore WAL-gap mitigation: when the
+  # operator triggers a PITR-to-target restore from a stale catalogue,
+  # platform-api auto-triggers a fresh CNPG Backup before applying the
+  # restored Cluster CR. Without `create`, the mitigation fails with
+  # 403 + the operator falls back to manual `kubectl cnpg backup`.
+  - apiGroups: ["postgresql.cnpg.io"]
+    resources: ["backups"]
+    verbs: ["get", "list", "create"]
+  # Barman Cloud Plugin (cnpg-i): WAL archive enable/disable upserts an
+  # ObjectStore CR per cluster (`<cluster>-system-store`) alongside the
+  # ScheduledBackup. The plugin's own controller reconciles the
+  # ObjectStore against the actual S3 destination — platform-api just
+  # supplies the spec. Replaces the deprecated in-tree
+  # spec.backup.barmanObjectStore path (CNPG 1.30 will remove it).
+  - apiGroups: ["barmancloud.cnpg.io"]
+    resources: ["objectstores"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  # PITR uses the external-snapshotter API (snapshot.storage.k8s.io)
+  # to wrap a Longhorn snapshot as a CSI VolumeSnapshot that CNPG
+  # bootstrap.recovery.volumeSnapshots can consume. VolumeSnapshot is
+  # namespace-scoped; VolumeSnapshotContent is cluster-scoped (hence
+  # the ClusterRole grant).
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots", "volumesnapshotcontents"]
+    verbs: ["get", "list", "create", "delete"]
+  # The Backup-Now admin action creates Backup CRs directly; Longhorn's
+  # controller then snapshots the volume and uploads to the active
+  # BackupTarget. Snapshot CRs are needed for the two-step create-
+  # snapshot-then-backup pattern some Longhorn versions require.
+  - apiGroups: ["longhorn.io"]
+    resources: ["backups", "snapshots"]
+    verbs: ["create", "delete"]
+  # PITR orchestrator suspends Flux's `platform` Kustomization for the
+  # cutover window so its 5-min reconcile does not race delete-source +
+  # recreate-source. Without this the orchestrator gets HTTP 409 on
+  # recreate (Flux re-applied the cluster from git's bootstrap.initdb
+  # mid-cutover) and the source comes up with an empty DB. Get/list are
+  # for the resume-on-recovery path; patch is the suspend/resume verb.
+  - apiGroups: ["kustomize.toolkit.fluxcd.io"]
+    resources: ["kustomizations"]
+    verbs: ["get", "list", "patch"]
+  # ADR-045 W13/W16 — the in-cluster upgrade/rollback re-pins the Flux source by
+  # PATCHing its spec.ref (get/list to read the current ref + resolve the source;
+  # patch to re-pin forward / roll back): a GitRepository, or since R49 the
+  # signed OCIRepository. Host-side platform-ops uses the admin kubeconfig, but
+  # the backend pod route needs this. platform-api-flux-scope limits the patch.
+  - apiGroups: ["source.toolkit.fluxcd.io"]
+    resources: ["gitrepositories", "ocirepositories"]
+    verbs: ["get", "list", "patch"]
+  # Phase 4: cluster-network admin module — CRUD on the firewall-trust
+  # CRDs that the firewall-reconciler converges into nft sets on
+  # every node. ClusterTrustedRange is permanent; ClusterPendingPeer is
+  # short-lived (TTL-enforced by the reconciler) so platform-api needs
+  # only get/list/create/patch/delete (no /status — the reconciler
+  # owns status and has its own service account).
+  - apiGroups: ["networking.insula.host"]
+    resources: ["clustertrustedranges", "clusterpendingpeers", "clusterfirewallblacklists"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+---
+# ServiceAccount for the management API
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: platform-api
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+---
+# Bind platform-api role to the service account
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: platform-api-binding
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: platform-api
+subjects:
+  - kind: ServiceAccount
+    name: platform-api
+    namespace: platform
+---
+# ─── platform-api: node Plans for an upgrade run (ADR-064) ─────────
+#
+# An upgrade updates every node before the services: platform-api creates the
+# insula-node-update / insula-node-finish Plans, and the system-upgrade-controller
+# runs one privileged job per node. Namespaced to system-upgrade only, and the
+# Plan content is pinned by ValidatingAdmissionPolicy platform-api-plan-scope
+# (platform-api-guardrails/plan-scope.yaml). The per-node jobs are read through
+# the ClusterRole's batch rule.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: platform-api-node-upgrade
+  namespace: system-upgrade
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+rules:
+  - apiGroups: ["upgrade.cattle.io"]
+    resources: ["plans"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: platform-api-node-upgrade
+  namespace: system-upgrade
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: platform-api-node-upgrade
+subjects:
+  - kind: ServiceAccount
+    name: platform-api
+    namespace: platform
+---
+# ─── pg-dump-job SA (System Backup Phase 2.4b) ─────────────────────
+#
+# Runs the per-CNPG-cluster pg_dump Job (backend/src/cli/pg-dump-job.ts).
+# Replaces the prior `serviceAccountName: platform-api` which gave the
+# Job pod cluster-wide secrets:* + pods/exec — far more than it needs.
+#
+# This SA only needs to:
+#   - Read CNPG Cluster CRs (to find bootstrap.initdb.secret.name)
+#   - Read the resulting Secret in any source namespace (only the
+#     per-cluster -app/-app-credentials Secret in practice)
+#   - Read backup_configurations rows from platform DB (handled
+#     out-of-band via DATABASE_URL secretKeyRef on the Job pod env)
+#
+# We can't tighten secrets by name in K8s RBAC — only by namespace.
+# Cluster-wide get is the minimum that supports any source namespace
+# without per-cluster RoleBinding churn. Verbs are reduced from
+# get/list/watch/create/update/delete/patch to just `get`.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pg-dump-job
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: system-backup
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pg-dump-job
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: system-backup
+rules:
+  # Read CNPG Cluster CR to discover bootstrap.initdb.secret.name.
+  - apiGroups: ["postgresql.cnpg.io"]
+    resources: ["clusters"]
+    verbs: ["get"]
+  # Read per-cluster credentials Secret. Cluster-scoped get is wider
+  # than ideal but K8s RBAC can't constrain by Secret name across
+  # arbitrary namespaces without per-namespace RoleBinding.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pg-dump-job-binding
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: system-backup
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pg-dump-job
+subjects:
+  - kind: ServiceAccount
+    name: pg-dump-job
+    namespace: platform
+---
+# ClusterRole: hosting-readonly — for monitoring/support access
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: hosting-readonly
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces", "pods", "services", "configmaps", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "replicasets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list", "watch"]

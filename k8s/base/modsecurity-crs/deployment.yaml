@@ -1,0 +1,361 @@
+# OWASP ModSecurity-CRS sidecar Deployment.
+#
+# Fronted by the platform's ModSecurity Yaegi plugin
+# (k8s/base/traefik/plugins/modsecurity), loaded into the Traefik
+# DaemonSet as a local plugin (see scripts/bootstrap.sh's
+# install_traefik helm flags + k8s/base/traefik/
+# middlewares-modsecurity.yaml). When a tenant route opts into WAF
+# (wafEnabled=1), annotation-sync emits a reference to the shared
+# `modsecurity-crs@traefik` Middleware; the plugin proxies the request
+# body to this Service for verdict.
+#
+# This is the canonical OWASP image — nginx + libmodsecurity + the
+# CRS rules pre-loaded. Listens on :80, takes any HTTP request, returns
+# the matching status from the CRS evaluation. The plugin in Traefik
+# enforces the verdict (200 = allow, 403 = block).
+#
+# Resource sizing:
+#   * 2 replicas for HA (single replica would block all WAF-enabled
+#     routes on a pod restart). The image starts in ~3s.
+#   * Default per-replica: ~150MB memory, ~50m cpu. CRS evaluation
+#     is mostly regex matching against request body — scales with
+#     body size and CRS rule depth.
+#
+# The OWASP image proxies a request that passes the rules to BACKEND, the
+# modsec-stub (traefik/whoami, deployment-stub.yaml), and the plugin reads
+# the verdict's status code. The app's REAL response never comes through
+# here: the plugin sends the request only, then forwards it to the app
+# itself. See MODSEC_RESP_BODY_ACCESS below for what that means for the
+# response rules.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: modsec-crs
+  namespace: traefik
+  labels:
+    app.kubernetes.io/name: modsec-crs
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: waf
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: modsec-crs
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: modsec-crs
+        app.kubernetes.io/part-of: hosting-platform
+        app.kubernetes.io/component: waf
+    spec:
+      securityContext:
+        runAsNonRoot: false  # OWASP image starts nginx as root then drops
+        fsGroup: 0
+      containers:
+        - name: modsec
+          # OWASP CRS pre-loaded nginx + libmodsecurity image. The
+          # `-alpine` variant is tiny (~150MB final image). Pinned to
+          # CRS 4.31.0, the newest nginx-alpine build of it. Bump via PR
+          # after running the live block-test smoke.
+          image: docker.io/owasp/modsecurity-crs:4.31.0-nginx-alpine-202611300111
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: BACKEND
+              # The OWASP image expects a backend to proxy past the WAF
+              # check. nginx's `proxy_pass ${BACKEND}` APPENDS the
+              # original request URI to the BACKEND URL — so a fixed-
+              # path BACKEND like `.../health` becomes `/health/assets/
+              # x.js` etc. for any non-root request, returning 404 from
+              # the upstream. The Traefik ModSecurity plugin then
+              # forwards that 404 to the client (it does NOT
+              # discard the upstream response as a prior comment claimed
+              # empirical test on staging.example.test:
+              # / returned 200 because /health/ exists, but /assets/x.js
+              # returned 404 because /health/assets/x.js doesn't, and
+              # the admin panel rendered blank).
+              #
+              # Fix: point BACKEND at the modsec-stub Deployment in this
+              # namespace — traefik/whoami returns 200 with a tiny
+              # request-echo body for ANY path + method, regardless of
+              # what nginx appends to the URL. Same idea as the WAF-
+              # smoke-test trick the OWASP image's own examples use.
+              # See deployment-stub.yaml in this dir.
+              value: "http://modsec-stub.traefik.svc.cluster.local:80/"
+            - name: PARANOIA
+              # CRS paranoia level 1 — broad coverage with manageable
+              # false-positive rate. Operators wanting stricter checks
+              # can patch this in their overlay (2/3/4 progressively
+              # stricter).
+              value: "1"
+            - name: ALLOWED_METHODS
+              # CRS rule 911100 ("HTTP method is not allowed by policy")
+              # defaults to `tx.allowed_methods=GET HEAD POST OPTIONS`.
+              # Our admin / tenant API uses PATCH heavily —
+              # system-settings, auth/passkey-mode, routes/<id> updates,
+              # mtls-providers/clients/<cid>/certificates/<certid>
+              # (revoke — OAuth "client" here is the mTLS X.509 client
+              # cert holder, not a renamed concept), etc. — plus PUT +
+              # DELETE for resource
+              # lifecycle. Without this override, every non-POST mutating
+              # request gets a 403 from modsec at the middleware sub-
+              # request, the plugin forwards 403 verbatim, and the
+              # admin panel surfaces it as "could not save". Caught
+              # when admin couldn't set passkey-mode.
+              # Default-allow the full REST verb set we actually use.
+              value: "GET HEAD POST PUT PATCH DELETE OPTIONS"
+            - name: ANOMALY_INBOUND
+              # Anomaly score threshold for blocking. CRS sums rule
+              # scores per request; if total >= threshold, block. 5 is
+              # the OWASP recommended balanced value.
+              value: "5"
+            - name: ANOMALY_OUTBOUND
+              value: "4"
+            - name: MODSEC_RESP_BODY_ACCESS
+              # off. The only response this container ever sees is the
+              # stub's, and whoami's response is an ECHO of the request,
+              # body included. So the response rules (950–959: PHP, SQL,
+              # Java and IIS "leakage") never inspected an app's response.
+              # They scored the request a second time, through the echo,
+              # where none of the request-side exclusions in
+              # exclusion-rules-configmap.yaml apply. Production, 30 days:
+              # every one of the 19 outbound events (959100) was that.
+              #   · 17 webmail messages that mention PHP (953100), which
+              #     9000118 lets through on the request side.
+              #   · 2 saves of a .php file in the file manager (953120),
+              #     whose content 9000104 lets through.
+              # They did not refuse the request: the stub's 200 has gone out
+              # by the time the outbound score is added, and the plugin acts
+              # on that status (replayed locally against this image). They
+              # did land in WAF Events as "critical" for the user's own IP,
+              # which is what the auto-ban counts.
+              # Turning it off removes no protection, since no real
+              # response was ever inspected. Inspecting real responses
+              # would need the plugin to send them, which it does not.
+              value: "off"
+            - name: MODSEC_AUDIT_LOG
+              # Send the JSON audit record to a file instead of stdout.
+              #
+              # SecAuditLogParts includes part B (request headers), so every
+              # blocked request used to write the caller's full
+              # `Authorization: Bearer <jwt>` AND platform_session /
+              # platform_refresh cookies in CLEARTEXT to this pod's stdout —
+              # i.e. into node logs and anything shipping them. A WAF block is
+              # precisely when an admin's live credentials are most likely to
+              # be captured.
+              #
+              # The obvious fixes do not work: libmodsecurity 3.0.16 REJECTS
+              # `sanitiseRequestHeader` at config-parse time ("not yet
+              # supported") and crash-loops the WAF, and dropping part B breaks
+              # WAF Events, which resolves the client-facing hostname from
+              # request.headers["X-Forwarded-Host"].
+              #
+              # So the record goes to a file and the audit-redactor sidecar
+              # streams it to stdout with the secret-bearing headers masked.
+              # nginx's own `[error] ModSecurity:` lines stay on this
+              # container's stdout untouched (verified: stdout keeps the error
+              # lines and carries zero JSON and zero secrets).
+              value: /var/log/modsec/audit.log
+          ports:
+            - name: http
+              # OWASP CRS nginx-alpine image's default nginx config
+              # listens on :8080 (NOT :80) — confirmed in DinD smoke
+              # test. Operators using a different base
+              # image must adjust here AND in the Service below.
+              containerPort: 8080
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "128Mi"
+            limits:
+              memory: "512Mi"
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          # Keep answering for 5 s after the pod starts terminating. The plugin
+          # reaches this container through the Service's cluster IP, and a
+          # passed request's verdict goes out on a new connection. nginx stops
+          # listening the moment it is told to stop, but each node keeps
+          # sending new connections to the pod until it has dropped the pod
+          # from the Service a moment later. Those connections were refused,
+          # and the plugin fails closed, so each one was a 502 to a visitor of
+          # a WAF-protected site. That happens on every roll, and a roll
+          # follows every exclusion or trusted-IP change. Measured on a lab
+          # cluster at about 330 requests a second: 5 refused verdicts over
+          # two rolls. The kubelet's own sleep action, as for the panels and
+          # the API. The default 30 s grace period covers the pause plus
+          # nginx finishing the requests it already has.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          volumeMounts:
+            - name: audit-log
+              mountPath: /var/log/modsec
+            # Mount the platform's CRS exclusion file at the standard
+            # CRS pre-rules path. The image globs every *.conf under
+            # /etc/modsecurity.d/owasp-crs/rules/ at startup, so this
+            # file is auto-loaded. `subPath` is REQUIRED — without it
+            # the whole rules dir would be replaced with just our one
+            # file and the cluster would have effectively no WAF.
+            # See exclusion-rules-configmap.yaml for the rule body
+            # and scope rationale.
+            - name: exclusion-rules
+              mountPath: /etc/modsecurity.d/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
+              subPath: REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
+              readOnly: true
+            # F4 — DB-rendered exclusions. Reconciler at
+            # backend/src/modules/waf-rule-exclusions/reconciler.ts
+            # patches the ConfigMap data + bumps a hash annotation on
+            # this Deployment so pods roll and pick up the new rules.
+            # Mounted with subPath alongside the static 900 file so
+            # both layers are in the CRS auto-load directory.
+            - name: exclusion-rules-dynamic
+              mountPath: /etc/modsecurity.d/owasp-crs/rules/REQUEST-901-EXCLUSION-RULES-BEFORE-CRS-DYNAMIC.conf
+              subPath: REQUEST-901-EXCLUSION-RULES-BEFORE-CRS-DYNAMIC.conf
+              readOnly: true
+        # Streams the JSON audit record to stdout with credential-bearing
+        # headers masked, so the WAF Events scraper still gets complete records
+        # (including X-Forwarded-Host and messages[] rule ids) while bearer
+        # tokens and session cookies never reach a log sink.
+        #
+        # Same image as the WAF container — no extra image to pull, pin or
+        # patch. Redaction is a value-only substitution, so the record stays
+        # valid JSON (verified against a real blocked request).
+        - name: audit-redactor
+          image: docker.io/owasp/modsecurity-crs:4.31.0-nginx-alpine-202611300111
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              touch /var/log/modsec/audit.log
+              # Cap growth: the file is a stream buffer, not storage. tail -F
+              # follows by name and survives the truncate.
+              (
+                while true; do
+                  sz=$(wc -c < /var/log/modsec/audit.log 2>/dev/null || echo 0)
+                  [ "$sz" -gt 52428800 ] && : > /var/log/modsec/audit.log
+                  sleep 60
+                done
+              ) &
+              # Shutdown handling is NOT optional here, and QUIT is the signal
+              # that actually matters.
+              #
+              # Two compounding defects, both:
+              #
+              #  1. `exec cmd | sed` does NOT replace the shell — a pipeline
+              #     runs in subshells, so PID 1 stayed /bin/sh with tail and
+              #     sed as children, and only PID 1 is signalled.
+              #  2. This image sets STOPSIGNAL=SIGQUIT (the nginx convention),
+              #     which containerd honours — and busybox ash IGNORES SIGQUIT
+              #     (/proc/1/status showed SigIgn bit 3 set). So the stop
+              #     signal landed on a process that ignored it.
+              #
+              # Result: every rollout sat out the full 30s grace period and was
+              # SIGKILLed. The resulting exit 137 was then reported to admins
+              # as an OOM kill of `tenant "traefik"` — while the cgroup showed
+              # oom_kill=0 and an 8.5 MB peak against this 64 MiB limit, and the
+              # node's kernel ring buffer held no cgroup OOM for it at all.
+              #
+              # Trapping TERM alone does NOT fix it: verified that `docker stop`
+              # (which, like containerd, sends STOPSIGNAL) still took 30s and
+              # exited 137 until QUIT was added. With QUIT trapped: 1.0s, exit 0.
+              #
+              # `kill -TERM -1` inside a PID namespace signals every process
+              # EXCEPT PID 1 itself — exactly tail + sed + the watchdog.
+              # `trap -` first so the handler cannot re-enter. The poll loop
+              # exists because ash defers a trap until the foreground command
+              # returns, and `wait` on a never-exiting tail never returns.
+              tail -F -n0 /var/log/modsec/audit.log 2>/dev/null \
+                | sed -u -E 's/("(Authorization|Cookie|Set-Cookie|Proxy-Authorization|X-Api-Key)":")[^"]*"/\1<redacted>"/g' &
+              pipeline=$!
+              trap 'trap - TERM INT QUIT; kill -TERM -1 2>/dev/null || true; exit 0' TERM INT QUIT
+              while kill -0 "$pipeline" 2>/dev/null; do sleep 1; done
+          # Outlive the WAF container's 5 s pause. Each container is told to
+          # stop when its own preStop ends. Without a pause this one stopped at
+          # once, while modsec was still answering, and the audit records of
+          # those last requests would never reach WAF Events. 10 s covers that
+          # pause, nginx finishing its open requests and tail's one-second poll.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: audit-log
+              mountPath: /var/log/modsec
+      volumes:
+        - name: audit-log
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: exclusion-rules
+          configMap:
+            name: modsec-crs-exclusions
+            items:
+              - key: REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
+                path: REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf
+        - name: exclusion-rules-dynamic
+          configMap:
+            name: modsec-crs-exclusions-dynamic
+            items:
+              - key: REQUEST-901-EXCLUSION-RULES-BEFORE-CRS-DYNAMIC.conf
+                path: REQUEST-901-EXCLUSION-RULES-BEFORE-CRS-DYNAMIC.conf
+      # One replica per server, HARD. The preferred podAntiAffinity this replaces
+      # let both WAF replicas land on one server whenever only one could take a
+      # pod (production: a server powered off while another was
+      # cordoned) — and nothing moved them back. DoNotSchedule counts a down or
+      # cordoned server as a place the pod belongs, so a replacement WAITS for
+      # it instead of doubling up (one replica keeps serving), and lands back
+      # there when it returns. Safe because system-node-affinity pins this to
+      # servers, which it tolerates; a single server is a single domain, so
+      # both replicas still run there. matchLabelKeys counts per revision, so a
+      # rollout never waits on its own old pods.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          matchLabelKeys:
+            - pod-template-hash
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: modsec-crs
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: modsec-crs
+  namespace: traefik
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: waf
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: modsec-crs
+  ports:
+    - name: http
+      # Service Port stays 80 (the modsecurity-crs@traefik Middleware's
+      # modSecurityUrl uses the bare hostname, which resolves to
+      # Service:80). targetPort=8080 maps to the container's listen
+      # port (see Deployment containerPort above).
+      port: 80
+      targetPort: http
+      protocol: TCP

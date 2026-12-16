@@ -1,0 +1,39 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# backup-rclone-shim — universal backup mediator.
+#
+# Per BACKUP_ARCHITECTURE_RFC §13a:
+#   - DaemonSet (one pod per node) running `rclone serve s3`
+#   - Service with internalTrafficPolicy: Local → zero cross-node hops
+#   - Per-class buckets (system / tenant / mail × crypt + raw variants)
+#   - Encryption driven by BACKUP_TARGET_KEY (Secret platform/backup-target-key)
+#
+# This package defines the static manifests. The dynamic config (rclone.conf
+# + buckets.txt) is rendered into the ConfigMap by platform-api's
+# backup-rclone-shim/config-renderer module (R-X4). Until that lands,
+# the shim's launcher script sleeps when buckets.txt is empty.
+
+resources:
+  - serviceaccount.yaml
+  - configmap-placeholder.yaml
+  # R-X4-followup: rclone.conf moved out of the ConfigMap into a Secret
+  # so cluster principals with `get configmap` in `platform` cannot
+  # recover upstream provider credentials. SSH PEM keys land in a
+  # peer Secret.
+  - secret-placeholder.yaml
+  - ssh-keys-secret-placeholder.yaml
+  - daemonset.yaml
+  - service.yaml
+  - networkpolicy.yaml
+  # Who may reach the temporary read-only source shims (backup-source-shim).
+  - source-shim-networkpolicy.yaml
+  # NB: no PodDisruptionBudget. A PDB cannot protect DaemonSet pods — the
+  # disruption controller resolves the owning controller's `scale`
+  # subresource to compute "expected pods", and DaemonSets do not implement
+  # `scale`. The result is a perpetual `CalculateExpectedPodCountFailed`
+  # warning and a PDB that enforces nothing. One-at-a-time rolling restarts
+  # are already enforced by the DaemonSet's own
+  # updateStrategy.rollingUpdate.maxUnavailable=1 (see daemonset.yaml).
+
+namespace: platform

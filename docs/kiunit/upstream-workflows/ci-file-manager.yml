@@ -1,0 +1,149 @@
+name: File-Manager CI
+
+on:
+  push:
+    branches: [development]
+    paths: ['images/file-manager/**', '.github/workflows/ci-file-manager.yml']
+  pull_request:
+    branches: [development, main]
+    paths: ['images/file-manager/**', '.github/workflows/ci-file-manager.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ghcr.io/${{ github.repository }}/file-manager
+
+jobs:
+  test:
+    name: Unit tests (node --test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: '22'
+      - name: Run server unit + security tests
+        working-directory: images/file-manager
+        run: node --test
+      # Ownership needs root (only root can give a file to www-data); as the
+      # runner user the file skips, so run it again under sudo. REQUIRED turns
+      # a skip into a failure, so this step can never pass without running.
+      - name: Run ownership tests as root
+        working-directory: images/file-manager
+        run: sudo env "PATH=$PATH" FM_OWNERSHIP_REQUIRED=1 node --test ownership.test.mjs
+
+  build:
+    name: Build + Scan + Push
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,prefix=
+            # Gate on `development`, NOT {{is_default_branch}}: ADR-053 made
+            # `development` the branch that builds, but the repo's DEFAULT branch
+            # is still `main` — so is_default_branch is FALSE here and NEITHER tag
+            # was emitted. Unlike ci-sftp-gateway (which had an extract-tag step
+            # that exit 1'd, so it failed loudly), this workflow just SUCCEEDED
+            # while silently publishing nothing but the sha tag. Both overlays
+            # pin `file-manager:latest`, so `latest` has been frozen at its
+            # pre-cutover build since 2026-06-22 and no file-manager change has
+            # reached a cluster since. Caught while cutting the RC that ships the
+            # sftp-serve jail rewrite — which would have been inert on staging.
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/development' }}
+            type=raw,value={{date 'YYYYMMDDHHmmss'}}-{{sha}},enable=${{ github.ref == 'refs/heads/development' }}
+
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        id: build
+        with:
+          context: images/file-manager
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          # Use the first tag from metadata-action, not github.sha.
+          # docker/metadata-action emits a short (7-char) sha by default,
+          # whereas github.sha is the full 40-char commit — the long form
+          # was never pushed, so Trivy always died with "manifest unknown".
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+        if: github.event_name != 'pull_request'
+
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4
+        if: github.event_name != 'pull_request'
+        with:
+          sarif_file: trivy-results.sarif
+          category: file-manager
+
+      - name: Trivy gate (untracked fixable CRITICAL)
+        if: github.event_name != 'pull_request'
+        uses: ./.github/actions/trivy-gate
+        with:
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+
+  # Pin the freshly-pushed image into the development overlay's platform-config,
+  # AFTER the push, from the image's OWN workflow — pinning from a different
+  # workflow is what caused the 2026-06-06 pull race. The backend resolves this
+  # image at RUNTIME from an env var, so it is invisible to the kustomization
+  # `images:` transformer; see .github/scripts/pin-config-image.sh.
+  #
+  # Tag label is the 7-char git sha (exactly what `type=sha,prefix=` pushes)
+  # rather than a re-derived timestamp: `{{date}}` is evaluated inside
+  # metadata-action, so recomputing it here would name a tag that was never
+  # pushed. The digest is authoritative regardless; the tag is a readable label.
+  pin-config:
+    name: Pin digest into the development overlay
+    needs: build
+    if: github.ref == 'refs/heads/development' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      # PER-IMAGE group, deliberately. A single shared group loses pins: GitHub
+      # keeps at most ONE pending job per concurrency group and cancels the rest,
+      # so when five image workflows fired together on 2026-08-07 the
+      # tenant-backup-tools pin was cancelled while the other four ran. Serialising
+      # was never needed anyway — pin-config-image.sh has a 4-attempt
+      # reset/re-apply/retry loop precisely because concurrent pins are expected.
+      group: pin-development-config-file-manager
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: development
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          .github/scripts/pin-config-image.sh file-manager-image \
+            "${IMAGE}:${GITHUB_SHA:0:7}@${DIGEST}"
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}

@@ -1,0 +1,6 @@
+{
+  "serverHostname": "${STALWART_HOSTNAME}",
+  "defaultDomain": "${STALWART_DOMAIN}",
+  "generateDkimKeys": false,
+  "requestTlsCertificate": true
+}

@@ -1,0 +1,103 @@
+name: Identifier Guard
+
+# Always-run, path-filter-free guards against leaking into this PUBLIC repo:
+# the operator's live cluster coordinates (apex domain, node-netblock IPs) and
+# secrets (gitleaks). Both scan the WHOLE tree, so both must run on every push
+# regardless of which paths changed.
+#
+# WHY THIS EXISTS (the gap it closes): scripts/ci-no-hardcoded-test-infra.sh
+# scans ALL tracked files (git ls-files), but the workflow that ran it
+# (ci-infrastructure.yml) is path-filtered to k8s/** scripts/** security/** —
+# so a backend/frontend/docs-only change never triggered the guard. That is
+# exactly how a live operator domain reached a backend test fixture
+# (backend/src/modules/platform-domain/service.test.ts) undetected. This job
+# runs the same guard on EVERY push to main + EVERY PR regardless of path.
+#
+# Lightweight by design: checkout + one bash script. No build, no deps, no
+# cluster — typically a few seconds. The companion job inside
+# ci-infrastructure.yml stays (harmless double-run only when k8s/scripts/
+# security change) so any branch-protection check that references it is
+# unaffected.
+
+on:
+  push:
+    branches: [development]
+  pull_request:
+    branches: [development, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: identifier-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  identifier-guard:
+    name: No operator IPs/domains in committed files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Scan every tracked file for operator domains and node IPs
+        # Repo-wide identifier guard. Real cluster values belong in the
+        # gitignored scripts/integration.env profile, never in committed
+        # files. See docs/development/INTEGRATION_TESTS.md.
+        run: ./scripts/ci-no-hardcoded-test-infra.sh
+
+  dated-comments:
+    name: No dates in code comments
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Scan code comments for dates
+        # Same reason this workflow exists: the guard reads the whole tree, so
+        # a path filter would let a backend-only change slip past it.
+        #
+        # This repo is public. Code comments had accumulated 2127 dated lines
+        # across 772 files, much of it narrating incidents — when a pod was
+        # OOM-killed and how often, which volume held how many gigabytes of
+        # dead blocks, which recovery depended on which setting. The incident
+        # detail now lives in the private insulahq/insula-ops repo; a comment
+        # here keeps the constraint and an OPS reference.
+        run: ./scripts/ci-no-dated-comments.sh
+
+  secret-scan:
+    name: Secret scan (gitleaks, repo-wide)
+    runs-on: ubuntu-latest
+    # Same gap, same fix as the identifier guard above. gitleaks scans the
+    # WHOLE tree (`--source .`) but its only home was ci-infrastructure.yml,
+    # which is path-filtered to k8s/** scripts/** security/** — so a secret
+    # committed under backend/, frontend/, packages/, documentation/,
+    # platform/ or the repo root was never scanned on a push to development.
+    #
+    # Found 2026-08-04 the hard way: a one-line .gitleaks.toml fix for a false
+    # positive did not re-run the scan at all, because the repo root is not in
+    # those three paths — the branch's last verdict stayed red on a finding
+    # that was already fixed.
+    #
+    # The copy inside ci-infrastructure.yml stays: harmless double-run when
+    # k8s/scripts/security change, and any branch protection referencing that
+    # check name keeps working.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install gitleaks (latest stable)
+        # Authenticated — same reason as ci-infrastructure.yml's copy: the
+        # unauthenticated api.github.com budget is 60/hr per shared runner IP
+        # and a 403 fails the whole workflow (seen 2026-08-21).
+        env:
+          GH_API_TOKEN: ${{ github.token }}
+        run: |
+          ver=$(curl -fsSL -H "Authorization: Bearer ${GH_API_TOKEN}" \
+                  https://api.github.com/repos/gitleaks/gitleaks/releases/latest \
+                  | grep -oE '"tag_name": *"v[^"]+"' | head -1 | sed -E 's/.*"v([^"]+)".*/\1/')
+          [ -n "$ver" ] || { echo "could not resolve gitleaks version"; exit 1; }
+          echo "gitleaks v$ver"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz" \
+            | tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
+      - name: Scan working tree for secrets
+        # --no-git scans current file contents (what merges to main), not
+        # history — already-rotated leaks don't block the build while new
+        # secrets are still caught.
+        run: gitleaks detect --no-git --source . --redact -c .gitleaks.toml -v

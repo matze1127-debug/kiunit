@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "composite": true,
+    "declaration": true,
+    "declarationMap": true,
+    "outDir": "dist",
+    "rootDir": "src",
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM"],
+    // This checkout's contracts, not node_modules (a worktree's node_modules
+    // is the main checkout's; same fix as backend/tsconfig.json).
+    "paths": {
+      "@insula/api-contracts": ["../api-contracts/dist/index.d.ts"]
+    }
+  },
+  "references": [{ "path": "../api-contracts" }],
+  "include": ["src"],
+  "exclude": ["**/*.test.ts", "**/*.test.tsx"]
+}

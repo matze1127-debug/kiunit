@@ -1,0 +1,101 @@
+# cnpg-system — CNPG plugin-barman-cloud deployment (R-X6).
+#
+# The plugin gives CNPG clusters a Backup/Recovery path through
+# barman-cloud which speaks S3 to the local-node backup-rclone-shim
+# DaemonSet. The shim translates S3 → operator-selected upstream
+# (S3 / SFTP / CIFS / NFS) per the SYSTEM-class target binding.
+#
+# Manifest is vendored verbatim from upstream v0.16.0:
+#   https://github.com/cloudnative-pg/plugin-barman-cloud/releases/download/v0.16.0/manifest.yaml
+#
+# Upgrade procedure:
+#   1. Fetch the new release's manifest.yaml
+#   2. Replace `plugin-barman-cloud-v<old>.yaml` (keep the version
+#      suffix so git diff shows the bump)
+#   3. Verify the ObjectStore CRD schema didn't break our reconciler
+#      (backend/src/modules/backup-rclone-shim/postgres-objectstore.ts)
+#   4. Roll out and run scripts/integration-postgres-backup.sh
+#
+# The plugin Deployment lives in `cnpg-system`, alongside the CNPG
+# operator helm-installed by bootstrap.sh. ObjectStore CRs themselves
+# go in the CNPG Cluster's namespace (`platform` for system-db).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - plugin-barman-cloud-v0.16.0.yaml
+
+# HA shape for the plugin Deployment. See patch-barman-cloud-ha.yaml for the
+# full rationale (drill: a single-replica plugin wedged all CNPG
+# reconciliation and took the platform DB + management API down with it).
+#
+# The `remove` op on spec.replicas must run as a JSON6902 patch — a
+# strategic-merge patch cannot delete a scalar field, and leaving `replicas: 1`
+# in the applied output would let Flux fight the platform-storage-policy
+# reconciler for ownership every tick.
+patches:
+  - path: patch-barman-cloud-ha.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: barman-cloud
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: barman-cloud
+    patch: |-
+      - op: remove
+        path: /spec/replicas
+  # Both replicas SERVE (no leader election). Up to v0.15.x upstream registered
+  # the CNPG-I gRPC server as a leader-only runnable, so with --leader-elect the
+  # second replica was a standby that never opened :9090: permanently 0/1 Ready
+  # and a readiness-probe Warning every 10 s, while adding nothing until a ~15 s
+  # lease takeover. v0.16.0 serves gRPC on every replica and elects a leader
+  # only for the ObjectStore controller; keeping election off leaves that
+  # controller on both replicas, as before. Everything the plugin runs is safe on two replicas at
+  # once — the gRPC hooks answer the CNPG operator's requests, and the one
+  # controller (ObjectStore → Role rules) converges to the same desired state —
+  # so both serve, both are Ready, and losing one node loses nothing: the
+  # Service routes to the survivor. `test` fails the build if an upstream bump
+  # moves the flag, instead of silently patching some other argument.
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: barman-cloud
+    patch: |-
+      - op: test
+        path: /spec/template/spec/containers/0/args/5
+        value: --leader-elect
+      - op: replace
+        path: /spec/template/spec/containers/0/args/5
+        value: --leader-elect=false
+
+# SECURITY NOTE (review HIGH #2, R-X6):
+#
+# The vendored upstream manifest grants the `plugin-barman-cloud`
+# ServiceAccount a ClusterRole with cluster-wide
+# `secrets: [create, delete, get, list, watch]` plus
+# `roles + rolebindings: [create, get, list, patch, update, watch]`.
+# A compromised plugin pod could therefore enumerate every Secret in
+# the cluster (including platform-db-credentials, BACKUP_TARGET_KEY,
+# every Tier-1 bundle Secret) and escalate via role manipulation.
+#
+# This is upstream's default RBAC. We accept it as a known risk in
+# v0.16.0 (unchanged since v0.13.0) because:
+#   - The plugin Deployment runs only one workload (the barman-cloud
+#     plugin server). The image is pinned by digest in the vendored
+#     manifest; tampering requires either a new release pull-through
+#     or a manual cluster mutation.
+#   - cert-manager already grants comparable cluster-wide Secret
+#     write access (for ACME credentials + cert issuance).
+#   - The plugin's only external trust is the operator-supplied
+#     ObjectStore creds Secret, which is HKDF-derived from
+#     BACKUP_TARGET_KEY and reconciled by platform-api on every tick.
+#
+# Future tightening: a strategic-merge patch could swap the
+# ClusterRole for a namespaced Role bound to `platform` only (where
+# the ObjectStore + Secret live). Filed as a follow-up.
+

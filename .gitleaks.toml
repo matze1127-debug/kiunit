@@ -1,0 +1,86 @@
+# .gitleaks.toml — secret-scanning config for this PUBLIC repo.
+#
+# Runs in CI (secret-scan job in ci-infrastructure.yml) over the working tree,
+# and locally via the opt-in pre-commit hook (scripts/install-git-hooks.sh →
+# `gitleaks protect --staged`). Builds on gitleaks' default ruleset and allows
+# the intentional, non-secret placeholders this repo uses.
+#
+# Context: an OAuth client secret and an admin password were once committed here.
+# This guard exists so that can never recur silently.
+
+title = "insula secret scan"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Intentional placeholders, dev/test fixtures, and doc values — not real secrets."
+regexes = [
+  # Placeholder identifiers used throughout committed files.
+  '''example\.test''',
+  '''(192\.0\.2|198\.51\.100|203\.0\.113)\.\d{1,3}''',   # RFC 5737 doc IPs
+  '''CHANGE[_-]?ME|REPLACE_WITH|<[a-z-]+>|your-[a-z-]+''',
+  '''not-a-real-[a-z0-9-]+''',           # deliberate invalid token in auth-gate integration tests (sent to prove rejection)
+  '''integration-[a-z0-9-]+\.sh''',      # integration-all.sh suite-registry labels ("<suite>:integration-<name>.sh") — filenames, not keys
+  # Dev/staging-only fixtures that MUST match committed config (Dex static
+  # clients, local-dev secrets, the unit-test JWT secret). Never used in prod.
+  '''local-dev-[a-z-]+''',
+  '''staging-secret-(admin|tenant)''',
+  '''test-secret-key-for-testing-only''',
+  '''roundcube-local-dev-password''',
+  '''0123456789abcdef''',                # the dummy 64-hex local-dev key
+  '''whsec_[A-Za-z0-9]+''',              # webhook-secret placeholder in API docs
+  # Documented HKDF derivation vector in restic-driver.ts — an OUTPUT of the
+  # published test key 0123…cdef over a fixture tenant id, asserted in
+  # restic-driver.test.ts. It unlocks nothing: real repo passwords derive from
+  # the per-cluster secrets key. Latent since the vector was written, and
+  # surfaced the first time a PR touched that file — this scan is path-filtered.
+  '''3e161d93045adabc875c3004158fccfccdcd7c4c9159d13af1703d5df86e0fc4''',
+  # rclone's well-known PUBLIC obscure key (shipped in rclone's own source).
+  '''9c935b48730a554d6bfd7c63c886a92bd390198eb8128afbf4de162b8b95f638''',
+  # Code field-reference, not a secret: the S3 secret is READ from an encrypted
+  # column (`secretKey = cfg.s3SecretKeyEncrypted ? decrypt(...) : ''`). The
+  # generic-api-key rule matches the identifier, not any literal value.
+  '''cfg\.s3SecretKeyEncrypted''',
+  # cluster-concurrency.ts's advisory-lock key — an arbitrary agreed-upon
+  # constant that MUST be committed (every replica has to pick the same number
+  # to contend on) and that unlocks nothing. generic-api-key captures the hex
+  # literal assigned to a name ending in `_KEY`. Allowlisted by value rather
+  # than by fingerprint because the line-pinned entry broke CI whenever a
+  # comment was added above the constant. A new lock key needs its own entry —
+  # that is deliberate, so each one gets looked at.
+  '''0x6f8c4e2d3a571980n''',
+  # platform_config ConfigMap key NAMES referenced via configMapKeyRef — not values.
+  # One pattern for both families so the v6 sibling (added with R13 dual-stack)
+  # does not have to be allowlisted again as a separate literal.
+  '''ingress-default-ipv[46]''',
+  # The sample Sec-WebSocket-Key from RFC 6455 §1.3 ("the sample nonce" in
+  # base64), used by the ModSecurity plugin's websocket-handshake tests. A
+  # published protocol example, not a credential.
+  '''dGhlIHNhbXBsZSBub25jZQ==''',
+]
+paths = [
+  '''.*\.example(\.\w+)?$''',           # *.example, *.example.yaml, …
+  '''scripts/integration\.env\.example''',
+  '''.*\.(test|spec)\.[jt]sx?$''',      # unit/spec test fixtures
+  '''.*/__tests__/.*''',
+  '''(^|/)package-lock\.json$''',
+  '''(^|/)CHANGELOG\.md$''',
+  '''k8s/overlays/dind/.*''',            # local-dev-only secrets (DinD), never prod
+  '''k8s/base/cnpg-system/.*''',        # vendored upstream (Barman Cloud Plugin)
+  '''scripts/local\.sh''',              # local DinD setup; prints dummy dev creds
+  '''scripts/spike-.*\.sh''',           # throwaway spike fixtures
+]
+
+# Sortable table headers: `sortKey="…"` names a column's row field (camelCase),
+# never a credential. generic-api-key reads `Key="<identifier>"` as an
+# assignment and flags the longer field names (`observedP95Millis`). The panels
+# have ~100 such headers, so a line-pinned .gitleaksignore fingerprint per hit
+# would break whenever a line moved. Scoped to that exact attribute shape, in
+# panel .tsx files only.
+[[allowlists]]
+description = "SortableHeader sortKey attributes in the panels"
+condition = "AND"
+regexTarget = "line"
+regexes = ['''sortKey=["'][A-Za-z][A-Za-z0-9_.]*["']''']
+paths = ['''^frontend/(admin|tenant)-panel/src/.*\.tsx$''']

@@ -1,0 +1,1187 @@
+# Insula component watch registry — SINGLE SOURCE OF TRUTH for the CVE/version watch.
+#
+# Guarded by scripts/ci-component-watch-check.sh (wired into Infrastructure CI):
+#   * schema     — every entry has the required fields with valid enum values
+#   * drift      — for pin_check:true entries the `pinned` literal MUST be present
+#                  in `pin_source` (so this file can never silently rot)
+#   * coverage   — every distinct image:/imageName: under k8s/ AND every chart/
+#                  binary pin in scripts/bootstrap.sh maps to a component here
+#                  (a new component can't be added without registering it)
+#   * SLA        — open KEV/critical ledger items past their tier SLA must carry
+#                  a mitigation (see security/cve-ledger.yaml)
+#
+# Process, tiering rubric, and how a fix flows to a release:
+#   docs/operations/COMPONENT_WATCH.md   (ADR-050)
+#
+# Field reference:
+#   id          stable kebab-case key (used by the ledger `component` field)
+#   tier        "0" critical | "1" high | "2" moderate | "3" low | "C" catalog | "X" external
+#   kind        chart | image | binary | plugin | npm | go | rust | external
+#   pinned      the exact version/tag/digest we run (drift-checked against pin_source)
+#   app_version (optional) upstream app version when `pinned` is a chart version
+#   pin_source  file that holds the pin (path only — guard greps the file, no line nums)
+#   pin_check   true = drift-guard the literal; false = first-party/floating (scan instead)
+#   watch       {type, repo, advisories} — where to look for new versions + advisories
+#   scan        how CVEs surface: trivy | osv | govulncheck | cargo-audit | manual | none
+#   deps        (first-party) lockfiles/modules the dep scanners read
+#   owner       platform | catalog | external
+#   dev_only    true = dev/test fixture, not part of a production install
+#   dormant     true = source kept in the repo, not built or shipped. A marker for
+#               readers and for the guard that re-arms with the feature; the
+#               dependency scan is switched off beside the lockfile itself
+#               (an osv-scanner.toml in the component's directory)
+#   notes       free text
+
+meta:
+  schema_version: 1
+  updated: "2026-07-08"
+  adr: ADR-050
+  runbook: docs/operations/COMPONENT_WATCH.md
+
+tiers:
+  "0": "Critical — internet-facing AND (auth/crypto/secret/data OR platform-wide blast)"
+  "1": "High — privileged/host or platform-wide, OR internet-facing single subsystem"
+  "2": "Moderate — cluster-internal, namespaced, authenticated"
+  "3": "Low — build-time toolchain / base + utility images (covered transitively by image scan)"
+  "C": "Catalog — tenant-facing runtime images, per-tenant blast (rebuild + tenant redeploy)"
+  "X": "External — consumed, not patched by us; watch advisories, coordinate, document"
+
+# Time-to-remediate a confirmed, reachable CVE (also encoded in the SLA guard).
+slas:
+  "0": { critical_kev: "48h", high: "7d", medium: "next-release" }
+  "1": { critical_kev: "7d",  high: "30d", medium: "next-release" }
+  "2": { critical_kev: "30d", high: "next-release", medium: "best-effort" }
+  "3": { critical_kev: "next-release", high: "best-effort", medium: "best-effort" }
+  "C": { critical_kev: "7d",  high: "30d", medium: "best-effort" }
+  "X": { critical_kev: "notify+document", high: "notify", medium: "-" }
+
+components:
+  # ───────────────────────────── Tier 0 — Critical ─────────────────────────────
+  - id: k3s
+    name: k3s (Kubernetes distribution / kube-apiserver, kubelet, etcd, kube-proxy)
+    tier: "0"
+    kind: binary
+    pinned: "v1.36.7+k3s1"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    repos: [rancher/k3s]
+    watch:
+      type: github_releases
+      repo: k3s-io/k3s
+      advisories: kubernetes/kubernetes
+      hold:
+        below: "1.37"
+        reason: >-
+          cert-manager v1.21 (supports 1.33–1.36) and Longhorn 1.13 (documented to 1.36)
+          do not support Kubernetes 1.37 yet, and its etcd 3.7 is one-way once every
+          member runs it (Flux 2.10 already supports 1.35–1.37). Lift with those two; take
+          1.36.x meanwhile.
+    scan: trivy    # chart/manifest images: scripts/list-chart-images.sh (weekly image scan)
+    owner: platform
+    notes: >-
+      Control plane + node runtime. Bundles CoreDNS, metrics-server, kube-proxy,
+      local-path (disabled), Traefik (we replace via Helm). Upgrades are SEQUENTIAL
+      (one minor at a time) via system-upgrade-controller Plans. Track k8s CVEs +
+      the embedded containerd/runc. storage/service.ts's image-purge pod runs
+      rancher/k3s at this version (tag form v…-k3s1) for crictl.
+
+  - id: calico
+    name: Calico CNI (network policy + WireGuard)
+    tier: "0"
+    kind: binary
+    pinned: "v3.33.1"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    watch: { type: github_releases, repo: projectcalico/calico, advisories: projectcalico/calico }
+    scan: trivy    # chart/manifest images: scripts/list-chart-images.sh (weekly image scan)
+    repos: [calico/node, tigera/operator]
+    owner: platform
+    notes: Enforces NetworkPolicy segmentation + WireGuard pod-to-pod encryption. Compromise = segmentation loss.
+
+  - id: traefik
+    name: Traefik (ingress / TLS termination / WAF plugin host)
+    tier: "0"
+    kind: chart
+    pinned: "43.1.0"
+    app_version: "v3.8.0"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    watch: { type: github_releases, repo: traefik/traefik-helm-chart, advisories: traefik/traefik }
+    scan: trivy    # chart/manifest images: scripts/list-chart-images.sh (weekly image scan)
+    owner: platform
+    notes: Internet-facing edge. Terminates TLS, hosts the CrowdSec + ModSecurity middleware plugins. TRAEFIK_CHART_VERSION.
+
+  - id: cert-manager
+    name: cert-manager (ACME / all platform TLS)
+    tier: "0"
+    kind: chart
+    pinned: "v1.21.3"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    watch: { type: github_releases, repo: cert-manager/cert-manager, advisories: cert-manager/cert-manager }
+    scan: trivy    # chart/manifest images: scripts/list-chart-images.sh (weekly image scan)
+    owner: platform
+    notes: Issues every cert in the cluster. CERT_MANAGER_CHART_VERSION.
+
+  - id: cnpg-operator
+    name: CloudNativePG operator (platform Postgres lifecycle)
+    tier: "0"
+    kind: chart
+    pinned: "0.29.2"
+    app_version: "v1.30.2"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    watch: { type: github_releases, repo: cloudnative-pg/cloudnative-pg, advisories: cloudnative-pg/cloudnative-pg, version_repo: cloudnative-pg/charts, tag_regex: '^cloudnative-pg-v(\d+\.\d+\.\d+)$' }
+    scan: trivy    # chart/manifest images: scripts/list-chart-images.sh (weekly image scan)
+    owner: platform
+    notes: Manages the platform Postgres cluster (HA, PITR, failover). CNPG_CHART_VERSION.
+
+  - id: postgresql
+    name: PostgreSQL (platform DB — CNPG-managed)
+    tier: "0"
+    kind: image
+    pinned: "18.7-202611160820-minimal-trixie"
+    pin_source: k8s/base/database.yaml
+    pin_check: true
+    repos: [cloudnative-pg/postgresql]
+    watch: { type: github_releases, repo: cloudnative-pg/postgres-containers, advisories: postgres/postgres }
+    scan: trivy
+    owner: platform
+    notes: >-
+      System DB at rest (all platform data, hashed creds). imageName: in the CNPG
+      Cluster CR, on CNPG's immutable build tag (the rolling minor tag moves weekly).
+      PG major upgrades are an explicit runbook (PG_MAJOR_UPGRADE.md). The image
+      scan reads imageName: (scripts/lib/config-images.py) — until it did, 18.3
+      ran with 14 fixable criticals that no scan saw.
+
+  - id: stalwart
+    name: Stalwart mail server (SMTP/IMAP/JMAP)
+    tier: "0"
+    kind: image
+    pinned: "v0.16.27"
+    pin_source: k8s/base/stalwart-mail/stalwart/deployment.yaml
+    pin_check: true
+    repos: [stalwartlabs/stalwart]
+    watch:
+      type: github_releases
+      repo: stalwartlabs/stalwart
+      advisories: stalwartlabs/stalwart
+      hold:
+        below: "1.0"
+        reason: >-
+          1.0 cannot be installed over 0.16: stalwart-migrate copies the data into a new
+          store, OAuth tokens are not carried over and the configuration model changed —
+          a planned mail migration with its own runbook, not a version bump (ADR-065).
+    scan: trivy
+    owner: platform
+    notes: Internet-facing mail (ports 25/465/587/993/JMAP). Handles mailbox creds + mail data. RocksDB store (see rocksdb-secondary-checkpoint).
+
+  - id: sealed-secrets
+    name: Sealed Secrets controller (secret-at-rest decryption)
+    tier: "0"
+    kind: chart
+    pinned: "2.22.0"
+    app_version: "v0.41.2"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    watch: { type: github_releases, repo: bitnami-labs/sealed-secrets, advisories: bitnami-labs/sealed-secrets, tag_regex: '^helm-v(\d+\.\d+\.\d+)$' }
+    scan: trivy    # chart/manifest images: scripts/list-chart-images.sh (weekly image scan)
+    owner: platform
+    notes: Holds the private key that decrypts all SealedSecrets. SEALED_SECRETS_CHART_VERSION.
+
+  - id: oauth2-proxy
+    name: oauth2-proxy (admin-UI auth gate)
+    tier: "0"
+    kind: image
+    pinned: "v7.15.6"
+    pin_source: k8s/base/oauth2-proxy/deployment.yaml
+    pin_check: true
+    repos: [oauth2-proxy/oauth2-proxy]
+    watch: { type: github_releases, repo: oauth2-proxy/oauth2-proxy, advisories: oauth2-proxy/oauth2-proxy }
+    scan: trivy
+    owner: platform
+    notes: One of the two admin-UI gates (oauth2 mode). Sits in front of Longhorn/Stalwart admin UIs.
+
+  - id: crowdsec
+    name: CrowdSec LAPI (IPS / behavioural bouncer)
+    tier: "0"
+    kind: image
+    pinned: "v1.8.3"
+    pin_source: k8s/base/crowdsec/deployment.yaml
+    pin_check: true
+    repos: [crowdsecurity/crowdsec]
+    watch: { type: github_releases, repo: crowdsecurity/crowdsec, advisories: crowdsecurity/crowdsec }
+    scan: trivy
+    owner: platform
+    notes: Edge defense — decides which IPs Traefik blocks. Part of the security control plane.
+
+  - id: modsecurity-crs
+    name: OWASP ModSecurity Core Rule Set (WAF sidecar)
+    tier: "0"
+    kind: image
+    pinned: "4.31.0-nginx-alpine-202611300111"
+    pin_source: k8s/base/modsecurity-crs/deployment.yaml
+    pin_check: true
+    repos: [owasp/modsecurity-crs]
+    watch: { type: github_releases, repo: coreruleset/coreruleset, advisories: coreruleset/coreruleset }
+    scan: trivy
+    owner: platform
+    notes: The active WAF verdict engine (Coraza WASM path is disabled). Internet-facing request inspection.
+
+  - id: crowdsec-traefik-plugin
+    name: CrowdSec bouncer Traefik plugin
+    tier: "0"
+    kind: plugin
+    pinned: "v1.8.1"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    watch:
+      type: github_releases
+      repo: maxlerebourg/crowdsec-bouncer-traefik-plugin
+      advisories: maxlerebourg/crowdsec-bouncer-traefik-plugin
+      hold:
+        below: "1.8.2"
+        reason: >-
+          v1.8.2 reads X-Forwarded-For only when the TCP peer is in the crowdsec
+          Middleware's forwardedHeadersTrustedIPs (pkg/ip/ip.go), a static private-range
+          list, while Traefik's own trust follows the cluster's trusted proxy ranges. On
+          an install that trusts a public proxy (a CDN, a cloud load balancer), CrowdSec
+          would then check the proxy's address and stop applying bans to the clients
+          behind it. Its fix (an XFF spoof) is not reachable here: Traefik drops
+          X-Forwarded-* from untrusted peers first. Lift once the Middleware's list
+          follows the cluster's trusted proxy ranges.
+    scan: manual
+    owner: platform
+    notes: Yaegi plugin loaded into Traefik. CROWDSEC_PLUGIN_VERSION. A Traefik Helm value, so existing clusters move with a Traefik values host migration (2026.10.23/0004).
+
+  - id: modsecurity-traefik-plugin
+    name: Traefik ModSecurity plugin (Insula's copy; forwards to CRS sidecar)
+    tier: "0"
+    kind: plugin
+    pinned: "github.com/insulahq/insula/traefik-plugins/modsecurity"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    watch: { type: github_releases, repo: madebymode/traefik-modsecurity-plugin, advisories: madebymode/traefik-modsecurity-plugin }
+    scan: manual
+    owner: platform
+    notes: MODSECURITY_PLUGIN_MODULE. Vendored in k8s/base/traefik/plugins/modsecurity (derived from madebymode v1.6.0, Apache-2.0; NOTICE lists the changes). Upstream is watched for fixes worth porting, not for bumps. Bridges Traefik → modsecurity-crs.
+
+  - id: backend-platform-api
+    name: platform-api (management API — Fastify/Node 22)
+    tier: "0"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/backend-deployment.yaml
+    pin_check: false
+    repos: [insulahq/insula/backend]
+    watch: { type: first_party }
+    scan: trivy+osv
+    deps: [package-lock.json, backend/package.json]
+    owner: platform
+    notes: >-
+      First-party. Auth (JWT/passkey), all tenant data, k8s RBAC client. Tag CI-pinned
+      by build-deploy.yml. Security-sensitive deps to watch: fastify, @fastify/jwt,
+      bcrypt, @simplewebauthn/server, ssh2, @kubernetes/client-node, pg, drizzle-orm,
+      pg-boss, nodemailer, archiver, handlebars, js-yaml.
+
+  - id: admin-panel
+    name: admin-panel (React 19 SPA + nginx)
+    tier: "0"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/admin-deployment.yaml
+    pin_check: false
+    repos: [insulahq/insula/admin-panel]
+    watch: { type: first_party }
+    scan: trivy+osv
+    deps: [frontend/admin-panel/package.json]
+    owner: platform
+    notes: First-party. Internet-facing login; XSS/supply-chain → super_admin session theft = platform-wide. React 19 / Vite 8 / nginx:1.31-alpine runtime.
+
+  - id: tenant-panel
+    name: tenant-panel (React 19 SPA + nginx)
+    tier: "0"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/tenant-deployment.yaml
+    pin_check: false
+    repos: [insulahq/insula/tenant-panel]
+    watch: { type: first_party }
+    scan: trivy+osv
+    deps: [frontend/tenant-panel/package.json]
+    owner: platform
+    notes: First-party. Internet-facing tenant login + Monaco/xterm. React 19 / Vite 8.
+
+  - id: bulwark
+    name: Bulwark webmail (JMAP-native SPA)
+    tier: "0"
+    kind: image
+    pinned: "sha256:707097284fdb66163c6fc4a6349fb0b82029054097063eb257b017eee2832e83"
+    pin_source: k8s/base/bulwark/deployment.yaml
+    pin_check: true
+    repos: [bulwarkmail/webmail]
+    watch: { type: github_releases, repo: bulwarkmail/webmail, advisories: bulwarkmail/webmail, pinned_version: "1.22.2" }
+    scan: trivy
+    owner: platform
+    notes: Internet-facing webmail, handles mail creds/content. Digest-pinned (good). Upstream advisories sparse → also watch manually.
+
+  - id: roundcube
+    name: Roundcube webmail
+    tier: "0"
+    kind: image
+    pinned: "sha256:c544fd26f4faa059b6daa35bcf843b9b742d43d92b0580e521345a1947df0b10"
+    pin_source: k8s/base/roundcube/deployment.yaml
+    pin_check: true
+    repos: [roundcube/roundcubemail]
+    watch: { type: github_releases, repo: roundcube/roundcubemail, advisories: roundcube/roundcubemail, pinned_version: "1.7.7" }
+    scan: trivy
+    owner: platform
+    notes: >-
+      Internet-facing webmail (frequent XSS CVEs upstream — watch closely). The
+      deployment is digest-pinned.
+
+  - id: sftp-gateway
+    name: SFTP gateway (chroot jail, k8s-exec into tenant storage)
+    tier: "0"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/sftp-gateway.yaml
+    pin_check: false
+    repos: [insulahq/insula/sftp-gateway]
+    watch: { type: first_party }
+    scan: trivy+govulncheck
+    deps: [images/sftp-gateway/go.mod]
+    owner: platform
+    notes: First-party (Go 1.25). Internet-facing SSH/SFTP into tenant volumes. Deps gliderlabs/ssh, golang.org/x/crypto, k8s client.
+
+  # ───────────────────────────── Tier 1 — High ─────────────────────────────
+  - id: longhorn
+    name: Longhorn (distributed block storage — all PVs)
+    tier: "1"
+    kind: chart
+    pinned: "v1.13.0"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    watch: { type: github_releases, repo: longhorn/longhorn, advisories: longhorn/longhorn }
+    scan: trivy    # chart/manifest images: scripts/list-chart-images.sh (weekly image scan)
+    repos: [longhornio/longhorn-manager, longhornio/longhorn-engine, longhornio/longhorn-instance-manager, longhornio/longhorn-share-manager, longhornio/longhorn-ui, longhornio/backing-image-manager]
+    owner: platform
+    notes: Backs every PVC (DB, mail, tenant storage). LONGHORN_VERSION.
+
+  - id: flux
+    name: Flux v2 (GitOps reconciler — supply chain)
+    tier: "1"
+    kind: binary
+    pinned: "2.10.1"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    watch: { type: github_releases, repo: fluxcd/flux2, advisories: fluxcd/flux2 }
+    scan: trivy    # chart/manifest images: scripts/list-chart-images.sh (weekly image scan)
+    repos: [fluxcd/source-controller, fluxcd/kustomize-controller, fluxcd/helm-controller, fluxcd/notification-controller]
+    owner: platform
+    notes: >-
+      Pinned 2026-06-12 (was CLI-latest, the last unpinned core component).
+      FLUX_VERSION in bootstrap.sh (bare semver — the official installer wants it
+      without the 'v'); `flux install` deploys controllers matching the CLI, so the
+      one pin covers both. Can deploy anything to the cluster. Watch
+      source-controller/kustomize-controller CVEs.
+
+  - id: victoria-metrics
+    name: VictoriaMetrics vmsingle (metrics TSDB + scraper + VMUI)
+    tier: "1"
+    kind: image
+    pinned: "v1.158.0"
+    pin_source: k8s/base/monitoring/vmsingle.yaml
+    pin_check: true
+    repos: [victoriametrics/victoria-metrics]
+    watch: { type: github_releases, repo: VictoriaMetrics/VictoriaMetrics, advisories: VictoriaMetrics/VictoriaMetrics }
+    scan: trivy
+    owner: platform
+    notes: >-
+      ADR-051. Latest stable OSS release — VictoriaMetrics LTS lines are
+      ENTERPRISE-image-only (no OSS v1.136.x tags exist), so the rolling line
+      is the only OSS option. Serves the admin-gated VMUI at admin.<apex>/metrics;
+      reads kube API (read-only scrape RBAC) and kubelet metrics.
+
+  - id: firewall-reconciler
+    name: firewall-reconciler DaemonSet (nft on host)
+    tier: "1"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/firewall-reconciler/daemonset.yaml
+    pin_check: false
+    repos: [insulahq/insula/firewall-reconciler]
+    watch: { type: first_party }
+    scan: trivy+govulncheck
+    deps: [images/firewall-reconciler/go.mod]
+    owner: platform
+    notes: First-party (Go 1.25, distroless). Privileged host nft writes. Deps google/nftables, k8s client.
+
+  - id: host-config-reconciler
+    name: host-config-reconciler DaemonSet (sysctl/limits/modules)
+    tier: "1"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/host-config-reconciler/daemonset.yaml
+    pin_check: false
+    repos: [insulahq/insula/host-config-reconciler]
+    watch: { type: first_party }
+    scan: trivy+govulncheck
+    deps: [images/host-config-reconciler/go.mod]
+    owner: platform
+    notes: First-party (Go 1.25, distroless). Writes host sysctl/limits/modprobe.
+
+  - id: security-probe
+    name: security-probe DaemonSet (read-only host posture)
+    tier: "1"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/security-probe/daemonset.yaml
+    pin_check: false
+    repos: [insulahq/insula/security-probe]
+    watch: { type: first_party }
+    scan: trivy+govulncheck
+    deps: [images/security-probe/go.mod]
+    owner: platform
+    notes: First-party (Go 1.25, distroless, drops ALL caps). Read-only host mounts → ConfigMaps. Dep modernc.org/sqlite.
+
+  - id: node-terminal
+    name: node-terminal image (privileged nsenter into host)
+    tier: "1"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/platform-config.yaml
+    pin_check: false
+    watch: { type: first_party }
+    scan: trivy
+    owner: platform
+    notes: First-party (alpine:3.20 + util-linux). super_admin-gated one-shot privileged pod; nsenter to PID1. Extreme blast radius if abused.
+
+  - id: private-worker-agent
+    name: private-worker-agent (frp tunnel client)
+    tier: "1"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/platform-config.yaml
+    pin_check: false
+    watch: { type: first_party }
+    scan: trivy
+    owner: platform
+    notes: First-party (alpine + frp 0.72.0, SHA-verified). Bridges private worker nodes across a trust boundary.
+
+  - id: frp
+    name: frp / frps (reverse-tunnel server + client binary)
+    tier: "1"
+    kind: image
+    pinned: "v0.72.0"
+    pin_source: k8s/base/platform-config.yaml
+    pin_check: true
+    repos: [fatedier/frps]
+    watch: { type: github_releases, repo: fatedier/frp, advisories: fatedier/frp }
+    scan: trivy
+    owner: platform
+    notes: fatedier/frps server image + frp client baked into private-worker-agent. Crosses trust boundaries → watch. Each tunnel IngressRoute admits only frp's fixed WebSocket handshake (`GET /~!frp`, FrpWebsocketPath in pkg/util/net/websocket.go); re-check that constant on a bump (private-workers/tunnel-route.test.ts pins it to this version).
+
+  - id: backup-rclone
+    name: backup-rclone shim (rclone DaemonSet for backup targets)
+    tier: "1"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/backup-rclone-shim/daemonset.yaml
+    pin_check: false
+    repos: [insulahq/insula/backup-rclone]
+    watch: { type: first_party }
+    scan: trivy
+    owner: platform
+    notes: First-party (alpine@digest + rclone 1.76.0 SHA-verified). Data egress to backup targets; holds target creds.
+
+  - id: rclone
+    name: rclone (upstream binary/image)
+    tier: "1"
+    kind: image
+    pinned: "1.76.0"
+    pin_source: k8s/base/backup/etcd-snap-via-shim-cronjob.yaml
+    pin_check: true
+    repos: [rclone/rclone]
+    watch: { type: github_releases, repo: rclone/rclone, advisories: rclone/rclone }
+    scan: trivy
+    owner: platform
+    notes: rclone/rclone image (etcd-snapshot-via-shim CronJob, the speedtest + streaming-store Jobs) + the SHA-verified binary baked into backup-rclone. Backup data path. The dev S3 fixture's bucket Job (k8s/dev/s3/s3.yaml) and the VM lab (lib/lab-svc.sh LAB_RCLONE_IMAGE, net-services.sh, start.sh) use the same tag — bump them with it.
+
+  - id: rclone-binary
+    name: rclone (host binary installed by bootstrap.sh)
+    tier: "1"
+    kind: binary
+    pinned: "v1.76.0"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    repos: [rclone/rclone]
+    watch: { type: github_releases, repo: rclone/rclone, advisories: rclone/rclone }
+    scan: none
+    owner: platform
+    notes: Host-side rclone static binary (install_rclone_if_missing → /usr/local/bin/rclone) for host-side restore. SAME version as the rclone image (kept in lockstep — bump both together); pinned to the GitHub release tag (v-prefixed) vs the Docker tag (no v).
+
+  - id: yq-binary
+    name: yq (mikefarah; host binary installed by bootstrap.sh)
+    tier: "2"
+    kind: binary
+    pinned: "v4.54.3"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    repos: [mikefarah/yq]
+    watch: { type: github_releases, repo: mikefarah/yq, advisories: mikefarah/yq }
+    scan: none
+    owner: platform
+    notes: Host-side yq static binary (install_yq → /usr/local/bin/yq), run as root over the cluster's Secrets when bootstrap writes the Tier-1 bundle. Pinned with a per-arch SHA-256 from the release's `checksums` file — bump the version and both checksums together. A fresh-install-only tool; existing nodes keep the yq they have.
+
+  - id: tenant-backup-tools
+    name: tenant-backup-tools (restic + JMAP backup)
+    tier: "1"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/platform-config.yaml
+    pin_check: false
+    repos: [insulahq/insula/tenant-backup-tools]
+    watch: { type: first_party }
+    scan: trivy
+    owner: platform
+    notes: First-party (debian:trixie-slim + restic + rsync). Mail backup data path; SSH keys; also the Stalwart pod's rsyncd sidecar that the standby replicates from. Watch restic + rsync CVEs (Debian pkgs).
+
+  - id: rocksdb-secondary-checkpoint
+    name: rocksdb-secondary-checkpoint (mail-archive checkpoint Job) — DORMANT, not shipped
+    # Not built, not pushed, not referenced by any manifest: its only user, the
+    # mail archive, is switched off (backend/src/modules/mail-admin/
+    # archive-dormant.ts). The entry stays for the `tracks` block below, which
+    # ci-rocksdb-stalwart-pin-check.sh reads again the day the archive is
+    # switched on. Until then nothing below is active: the tier, the pin and the
+    # scan describe the image as it is when built.
+    dormant: true
+    tier: "1"
+    kind: image
+    pinned: ci-pinned
+    # When switched on: resolved at runtime from ROCKSDB_SECONDARY_CHECKPOINT_IMAGE,
+    # defaulting to ghcr.io/insulahq/insula/rocksdb-secondary-checkpoint:latest —
+    # see backend/src/modules/mail-admin/archive.ts.
+    pin_source: backend/src/modules/mail-admin/archive.ts
+    pin_check: false
+    watch: { type: first_party }
+    scan: trivy+cargo-audit
+    # Cargo.LOCK, not Cargo.toml — osv-scanner and cargo-audit both read the
+    # lockfile; pointing at the manifest gave nominal coverage, not real coverage.
+    deps: [images/rocksdb-secondary-checkpoint/Cargo.lock]
+    # ── Coupled pin. Machine-readable so a guard can enforce it. ──────────────
+    # This binary opens Stalwart's live RocksDB store as a secondary instance, so
+    # the two MUST link the same C++ rocksdb. `verified_against` records the
+    # Stalwart release this was last checked against; if the `stalwart` component
+    # moves off that version, ci-rocksdb-stalwart-pin-check.sh fails until it is
+    # re-verified. Bumping librocksdb-sys on its own is never correct.
+    tracks:
+      component: stalwart
+      # LAST verified — Stalwart moves on while the image is dormant, and this
+      # field deliberately does not follow. Re-verify before switching on.
+      # Re-verified for the v0.16.26 -> v0.16.27 bump by diffing
+      # Stalwart's OWN Cargo.lock at both tags: librocksdb-sys 0.17.3+10.4.2 is
+      # identical across them, so this binary still links the same C++ rocksdb
+      # as the store it opens. Do NOT move this field without re-running that
+      # comparison — the number agreeing is the whole point.
+      verified_against: "v0.16.27"
+      crate: librocksdb-sys
+      crate_version: "0.17.3+10.4.2"
+    owner: platform
+    notes: >-
+      DORMANT since the mail archive was switched off. First-party (Rust 1.95,
+      distroless/cc). librocksdb-sys =0.17.3 (C++ rocksdb 10.4.2) coupled to
+      Stalwart's resolution — see `tracks`. When the archive is on it runs as
+      initContainer #1 of every no-downtime mail archive, against the live mail
+      store. The last image pushed to the registry was built for Stalwart
+      v0.16.26 and must not be run against a later one unverified.
+
+  # ── Third-party images the backend launches at runtime (added 2026-08-07) ──
+  # These were deployed with NO registry entry at all, so nothing watched them for
+  # CVEs, and all three ran on `:latest` until 2026-08-07. Now version-pinned to
+  # whatever `latest` resolved to that day (verified by manifest digest), so the
+  # pin changed no behaviour — it only made it reproducible and watchable.
+  - id: imapsync
+    name: imapsync (tenant mailbox migration Job)
+    tier: "2"
+    kind: image
+    pinned: "2.326"
+    pin_source: backend/src/modules/mail-imapsync/service.ts
+    pin_check: true
+    repos: [gilleslamiral/imapsync]
+    watch: { type: docker_hub, repo: gilleslamiral/imapsync }
+    scan: trivy
+    owner: platform
+    notes: >-
+      Third-party. Reads and writes TENANT MAILBOX CONTENT with tenant credentials
+      during migrations, so it handles secrets even though it is short-lived. Not
+      internet-facing; runs as a Job and exits. Upstream ships version tags despite
+      an in-repo comment that long claimed otherwise.
+  - id: ziti-edge-tunnel
+    name: OpenZiti edge tunnel (deployment network access)
+    tier: "2"
+    kind: image
+    pinned: "1.22.1"
+    pin_source: backend/src/modules/deployment-network-access/reconciler.ts
+    pin_check: true
+    repos: [openziti/ziti-edge-tunnel]
+    # GitHub releases, not Docker Hub: the image is tagged for prereleases too
+    # (1.22.0 on Docker Hub was a GitHub prerelease), and
+    # only the release stream skips them.
+    watch: { type: github_releases, repo: openziti/ziti-tunnel-sdk-c, advisories: openziti/ziti-tunnel-sdk-c }
+    scan: trivy
+    owner: platform
+    notes: Third-party. Opt-in per-deployment network access sidecar.
+  - id: zrok
+    name: zrok frontdoor (deployment network access)
+    tier: "2"
+    kind: image
+    pinned: "1.1.13"
+    pin_source: backend/src/modules/deployment-network-access/reconciler.ts
+    pin_check: true
+    repos: [openziti/zrok]
+    watch: { type: docker_hub, repo: openziti/zrok }
+    scan: trivy
+    owner: platform
+    notes: >-
+      Third-party. Opt-in per-deployment public-share frontdoor; today it only runs
+      `zrok enable` and waits (share wiring is a later milestone). Newest 1.x; zrok 2
+      is a separate image (openziti/zrok2) for zrok-2 controllers. Every release of
+      both lines, 2.0.8 included, ships the same controller-side Go modules and a
+      bundled ziti CLI and kubectl with critical CVEs — not reached by `zrok enable`;
+      see the image-scoped ledger entries.
+
+  - id: coraza-plugin
+    name: traefik-plugin-coraza (WASM WAF — currently disabled)
+    tier: "1"
+    kind: image
+    pinned: "v0.3.0"
+    app_version: "v0.3.0"
+    pin_source: docker/traefik-plugin-coraza/Dockerfile
+    pin_check: true
+    watch: { type: github_releases, repo: corazawaf/coraza-http-wasm, advisories: corazawaf/coraza-http-wasm }
+    scan: trivy
+    owner: platform
+    notes: CORAZA_WASM_VERSION. Built but NOT wired (CORAZA_PLUGIN_VERSION="" in bootstrap; ModSecurity-CRS is the active WAF). Watch in case re-enabled.
+
+  - id: system-upgrade-controller
+    name: Rancher system-upgrade-controller (k3s upgrade Plans)
+    tier: "1"
+    kind: image
+    pinned: "v0.21.1"
+    pin_source: k8s/base/system-upgrade-controller/controller.yaml
+    pin_check: true
+    repos: [rancher/system-upgrade-controller]
+    watch: { type: github_releases, repo: rancher/system-upgrade-controller, advisories: rancher/system-upgrade-controller }
+    scan: trivy
+    owner: platform
+    notes: Runs privileged upgrade jobs on nodes. Drives sequential k3s upgrades.
+
+  - id: suc-kubectl
+    name: rancher/kubectl (system-upgrade-controller drain image)
+    tier: "1"
+    kind: image
+    pinned: "v1.36.2"
+    pin_source: k8s/base/system-upgrade-controller/controller.yaml
+    pin_check: true
+    repos: [rancher/kubectl]
+    watch:
+      type: dockerhub
+      repo: rancher/kubectl
+      advisories: kubernetes/kubernetes
+      hold: { below: "1.37", reason: "follows bootstrap.sh's K3S_VERSION minor (k3s is held below 1.37)." }
+    scan: trivy
+    owner: platform
+    notes: >-
+      SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE — what a k3s upgrade Plan drains and uncordons
+      nodes with. Upstream SUC still defaults it to v1.30.3 (six minors behind, a
+      critical crypto/tls CVE); a local edit of the vendored manifest keeps it on
+      bootstrap.sh's K3S_VERSION minor. A ConfigMap value, so only config-images.py
+      puts it in the image scan.
+
+  - id: external-snapshotter
+    name: external-snapshotter (CSI VolumeSnapshot CRDs + controller)
+    tier: "1"
+    kind: binary
+    pinned: "v8.7.1"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    watch: { type: github_releases, repo: kubernetes-csi/external-snapshotter, advisories: kubernetes-csi/external-snapshotter }
+    scan: trivy    # chart/manifest images: scripts/list-chart-images.sh (weekly image scan)
+    owner: platform
+    notes: >-
+      snap_ver in install step. CNPG PITR + Longhorn VolumeSnapshotClass dependency.
+      Upstream's manifest at a tag names the PREVIOUS release's controller image, so
+      bootstrap.sh and 2026.10.23/0003 rewrite it to snap_ver (on the v8.6.0 pin the
+      clusters ran v8.5.0, with a critical grpc-go CVE).
+
+  - id: barman-cloud-plugin
+    name: CNPG Barman Cloud plugin (Postgres backups)
+    tier: "1"
+    kind: image
+    pinned: "v0.16.0"
+    pin_source: k8s/base/cnpg-system/plugin-barman-cloud-v0.16.0.yaml
+    pin_check: true
+    repos: [cloudnative-pg/plugin-barman-cloud, cloudnative-pg/plugin-barman-cloud-sidecar]
+    watch: { type: github_releases, repo: cloudnative-pg/plugin-barman-cloud, advisories: cloudnative-pg/plugin-barman-cloud }
+    scan: trivy
+    owner: platform
+    notes: >-
+      Postgres backup data path (WAL/base backups to object storage). The plugin
+      injects its sidecar (plugin-barman-cloud-sidecar, same version — SIDECAR_IMAGE,
+      base64 in the vendored Secret) into every Postgres pod; a version change rolls
+      the database pods.
+
+  - id: valkey
+    name: Valkey (cache)
+    tier: "1"
+    kind: image
+    pinned: "9.2.1-alpine"
+    pin_source: k8s/base/valkey/statefulset.yaml
+    pin_check: true
+    repos: [valkey/valkey]
+    watch: { type: github_releases, repo: valkey-io/valkey, advisories: valkey-io/valkey }
+    scan: trivy
+    owner: platform
+    dormant: true
+    notes: >-
+      Redis-compatible cache (Redis removed M14) — not deployed by any overlay; the
+      manifests are kept for re-activation. Pinned to a patch tag: 9.1.0–9.1.2 spin a
+      CPU on VMs without the TSC clock source.
+
+  - id: file-manager
+    name: file-manager (tenant web file browser sidecar)
+    tier: "1"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/platform-config.yaml
+    pin_check: false
+    watch: { type: first_party }
+    scan: trivy+osv
+    deps: [images/file-manager/Dockerfile]
+    owner: platform
+    notes: First-party (Node 22 + patched SFTP + chroot). Operates on tenant storage.
+
+  - id: claim-validator
+    name: claim-validator (admission/claim check)
+    tier: "1"
+    kind: image
+    pinned: ci-pinned
+    pin_source: k8s/base/platform-config.yaml
+    pin_check: false
+    repos: [insulahq/insula/claim-validator]
+    watch: { type: first_party }
+    scan: trivy+osv
+    deps: [images/claim-validator/Dockerfile]
+    owner: platform
+    notes: First-party (Node 22-alpine).
+
+  - id: age
+    name: age (secrets-bundle encryption tool)
+    tier: "1"
+    kind: binary
+    pinned: "v1.3.2"
+    pin_source: scripts/bootstrap.sh
+    pin_check: true
+    watch:
+      type: github_releases
+      repo: FiloSottile/age
+      advisories: FiloSottile/age
+      hold:
+        below: "1.4"
+        reason: >-
+          age-keygen 1.4 makes post-quantum keys the default, and the age that Debian
+          12/13 and Ubuntu 22.04/24.04 install from their packages (1.0.0 to 1.2.1) can
+          neither encrypt to nor decrypt with one: post-quantum recipients arrived in
+          1.3.0. This pin only installs where a distro has no age package, so a cluster
+          whose first server took 1.4 would hand its Debian and Ubuntu servers, and
+          dr-restore.sh, an operator key they cannot use. Lift with the move of the Tier-1
+          bundle to post-quantum keys: one pinned age >= 1.3 on every OS, and
+          dr-restore.sh accepting AGE-SECRET-KEY-PQ-1 identities.
+    scan: manual
+    owner: platform
+    notes: >-
+      age_ver in bootstrap (only where the distro has no age package; SHA-256-checked).
+      Encrypts the Tier-1 secrets bundle (SECRETS_LIFECYCLE.md). The backend image
+      takes Alpine's age package, not this pin.
+
+  # ───────────────────────────── Tier 2 — Moderate ─────────────────────────────
+  - id: reloader
+    name: Stakater Reloader (rollout on ConfigMap/Secret change)
+    tier: "2"
+    kind: image
+    pinned: "v1.4.25"
+    pin_source: k8s/base/reloader/reloader.yaml
+    pin_check: true
+    repos: [stakater/reloader]
+    watch: { type: github_releases, repo: stakater/Reloader, advisories: stakater/Reloader }
+    scan: trivy
+    owner: platform
+    notes: Watches ConfigMaps/Secrets and triggers rolling restarts.
+
+  - id: haproxy-mail
+    name: HAProxy (mail port front, DaemonSet built by platform-api)
+    tier: "1"
+    kind: image
+    pinned: "3.4-alpine"
+    pin_source: backend/src/modules/mail-admin/haproxy-builder.ts
+    pin_check: true
+    repos: [haproxy]
+    watch: { type: dockerhub, repo: haproxy, advisories: haproxy/haproxy }
+    scan: trivy
+    owner: platform
+    notes: >-
+      Runtime image, not in k8s/ (the API builds the DaemonSet). 3.4 is the current LTS
+      branch (supported to 2031-Q2). The mail path: a bump runs a mail E2E through
+      the DaemonSet (SMTP + IMAP, PROXY v2 client address in Stalwart's log).
+
+  - id: nginx-standalone
+    name: nginx (error pages + Roundcube's nginx)
+    tier: "2"
+    kind: image
+    pinned: "1.31-alpine"
+    pin_source: k8s/base/platform-suspended.yaml
+    pin_check: true
+    repos: [nginx]
+    watch: { type: github_releases, repo: nginx/nginx, advisories: nginx/nginx, tag_regex: '^release-(\d+\.\d+\.\d+)$' }
+    scan: trivy
+    owner: platform
+    notes: >-
+      The nginx pods: the suspended, bandwidth-exceeded and custom error pages, and
+      Roundcube's nginx. They run the panels' exact image (nginx:1.31-alpine by
+      digest, see base-images), so Dependabot's panel bump moves them too:
+      scripts/ci-nginx-image-sync.sh fails CI while any k8s nginx differs, and its
+      --write carries the bump over. Also k8s-manifests/generator.ts's image for a
+      catalog entry that names none (a tenant workload, tag only, not in the guard).
+
+  # postgres-client-backup removed 2026-08-26: the legacy pg_dump
+  # CronJob was retired with the target-activate path (its shim-era
+  # replacement is CNPG base backups + WAL; the manual pg-dump export
+  # runs inside the platform-api image, which is already watched).
+
+  - id: alpine-k8s
+    name: alpine/k8s (kubectl utility image for CronJobs)
+    tier: "2"
+    kind: image
+    pinned: "1.36.7"
+    pin_source: k8s/base/job-gc-cronjob.yaml
+    pin_check: true
+    repos: [alpine/k8s]
+    watch:
+      type: dockerhub
+      repo: alpine/k8s
+      advisories: kubernetes/kubernetes
+      hold: { below: "1.37", reason: "follows bootstrap.sh's K3S_VERSION minor (k3s is held below 1.37)." }
+    scan: trivy
+    owner: platform
+    notes: >-
+      kubectl-in-a-pod for GC/update-checker/backup/cluster-state CronJobs and the
+      Traefik plugin guard, on one tag that follows bootstrap.sh's K3S_VERSION minor
+      (kubectl's ±1-minor skew covers a cluster one behind). Its bundled kustomize and
+      aws-cli certifi carry ledger entries. Traefik's init containers no longer use
+      it (curlimages/curl, 2026.10.23/0004); the older host migrations that wrote
+      1.33.13 say so in a `# superseded-images:` header.
+
+  # ───────────────────────────── Tier 3 — Low / utility / base ─────────────────────────────
+  - id: busybox
+    name: busybox (init/utility containers)
+    tier: "3"
+    kind: image
+    pinned: "1.37"
+    pin_source: k8s/base/valkey/statefulset.yaml
+    pin_check: true
+    repos: [busybox]
+    watch:
+      type: dockerhub
+      repo: busybox
+      advisories: mirror/busybox
+      hold: { below: "1.38", reason: "the official image tags 1.38 `unstable` (BusyBox's own label for a x.y.0 line); 1.37 is the newest line it does not." }
+    scan: trivy
+    owner: platform
+    notes: initContainers/janitors, k8s/ and the backend (catalog + custom-container init-dirs, mail cleanup pods) on one tag. A changed init image reaches each tenant app at its next save/redeploy, not at upgrade.
+
+  - id: curl
+    name: curlimages/curl (probe/init utility)
+    tier: "3"
+    kind: image
+    pinned: "8.23.0"
+    pin_source: k8s/base
+    pin_check: false
+    repos: [curlimages/curl]
+    watch: { type: github_releases, repo: curl/curl, advisories: curl/curl, tag_regex: '^curl-(\d+_\d+_\d+)$' }
+    scan: trivy
+    owner: platform
+    notes: >-
+      HTTP probe init containers (k8s/base) and Traefik's two init containers
+      (bootstrap.sh TRAEFIKVALUES, 2026.10.23/0004). pin_check off (multiple files) —
+      covered by the image scan and ci-component-watch-check's literal check.
+
+  - id: alpine-util
+    name: alpine (utility/init base in manifests)
+    tier: "3"
+    kind: image
+    pinned: "3.25"
+    pin_source: k8s/base
+    pin_check: false
+    repos: [alpine]
+    watch: { type: alpine_secdb, repo: alpinelinux/alpine, advisories: alpinelinux/alpine }
+    scan: trivy
+    owner: platform
+    notes: Bare alpine init/utility containers + the FROM base for most first-party images.
+
+  - id: traefik-whoami
+    name: traefik/whoami (WAF test stub)
+    tier: "3"
+    kind: image
+    pinned: "v1.12.0"
+    pin_source: k8s/base/modsecurity-crs/deployment-stub.yaml
+    pin_check: true
+    repos: [traefik/whoami]
+    watch: { type: github_releases, repo: traefik/whoami, advisories: traefik/whoami }
+    scan: trivy
+    owner: platform
+    notes: Test backend for the ModSecurity-CRS verdict path. Internal-only.
+
+  - id: base-images
+    name: Build-time base images (node/nginx/golang/rust/debian/distroless)
+    tier: "3"
+    kind: image
+    pinned: multiple
+    pin_source: backend/Dockerfile
+    pin_check: false
+    watch: { type: manual }
+    scan: trivy
+    owner: platform
+    notes: >-
+      FROM bases for first-party images, digest-pinned and kept fresh by Dependabot's
+      docker updater; each image's build fails on an untracked fixable CRITICAL, and
+      Alpine/Debian final stages upgrade their packages at build time: node:22-alpine,
+      node:22-slim, nginx:1.31-alpine, golang:1.26-alpine, alpine:3.25,
+      rust:1.95-bookworm, debian:trixie-slim, gcr.io/distroless/static,
+      gcr.io/distroless/cc-debian12, busybox:1.37.
+
+  - id: ci-toolchain
+    name: CI toolchain (GitHub Actions + cosign + osv-scanner)
+    tier: "3"
+    kind: external
+    pinned: multiple
+    pin_source: .github/workflows
+    pin_check: false
+    watch: { type: github_releases, repo: actions/checkout }
+    scan: dependabot
+    owner: platform
+    notes: >-
+      Pinned action versions (actions/checkout@v4, setup-node@v4, setup-go@v5,
+      docker/build-push-action@v6, sigstore/cosign-installer@v3,
+      aquasecurity/trivy-action@0.35.0, codeql-action@v3). Bumped via Dependabot
+      github-actions ecosystem.
+
+  # ───────────────────────────── Tier C — Catalog (tenant runtimes) ─────────────────────────────
+  - id: catalog-node22
+    name: catalog/node22 (tenant Node.js runtime)
+    tier: "C"
+    kind: image
+    pinned: "node:22-alpine"
+    pin_source: catalog-images/node22/Dockerfile
+    repos: ["ghcr.io/insulahq/application-catalog/nodejs"]
+    pin_check: true
+    watch: { type: github_releases, repo: nodejs/node, advisories: nodejs/node, tag_regex: '^v(22\.\d+\.\d+)$' }
+    scan: trivy
+    owner: catalog
+    notes: Tenant-facing runtime. Per-tenant blast radius. Rebuild + tenant redeploy to remediate.
+
+  - id: catalog-static-nginx
+    name: catalog/static-nginx (tenant static site runtime)
+    tier: "C"
+    kind: image
+    pinned: "nginx:1.31-alpine"
+    pin_source: "insulahq/application-catalog: static-nginx/Dockerfile"
+    pin_check: false
+    repos: ["ghcr.io/insulahq/application-catalog/static-nginx"]
+    watch: { type: github_releases, repo: nginx/nginx, advisories: nginx/nginx, tag_regex: '^release-(\d+\.\d+\.\d+)$' }
+    scan: trivy
+    owner: catalog
+    notes: >-
+      Tenant static hosting runtime. What tenants run is the Official Catalog's build
+      (insulahq/application-catalog static-nginx/). It follows nginx's 1.31 line on the
+      official nginx:1.31-alpine image, published as static-nginx:1.31 (catalog version
+      1.31.x, catalog #31; on the official image since #30, when Minimus's registry
+      stopped serving anonymous pulls). Deployments still on catalog version 1.31.2 run
+      the frozen static-nginx:1.31.2 until upgraded. The watch follows every nginx
+      release, mainline included, so a new line (1.33) shows as behind; patch releases
+      within 1.31 arrive with the catalog's weekly rebuild. The catalog-images/ copy in
+      this repo is an older nginx:1.30-alpine variant that nothing builds.
+
+  - id: catalog-nginx-php84
+    name: catalog/nginx-php84 (PHP-FPM 8.4 runtime)
+    tier: "C"
+    kind: image
+    pinned: "php:8.4-fpm-alpine"
+    pin_source: catalog-images/nginx-php84/Dockerfile
+    pin_check: true
+    watch: { type: github_releases, repo: php/php-src, advisories: php/php-src }
+    scan: trivy
+    owner: catalog
+    notes: Tenant PHP runtime (FPM). PHP CVE cadence is frequent — watch closely.
+
+  - id: catalog-apache-php84
+    name: catalog/apache-php84 (PHP 8.4 + Apache)
+    tier: "C"
+    kind: image
+    pinned: "php:8.4-apache-bookworm"
+    pin_source: catalog-images/apache-php84/Dockerfile
+    pin_check: true
+    watch: { type: github_releases, repo: php/php-src, advisories: php/php-src }
+    scan: trivy
+    owner: catalog
+    notes: Tenant PHP+Apache runtime.
+
+  - id: catalog-wordpress-php84
+    name: catalog/wordpress-php84 (managed WordPress)
+    tier: "C"
+    kind: image
+    pinned: "wordpress:php8.4-apache"
+    pin_source: catalog-images/wordpress-php84/Dockerfile
+    pin_check: true
+    watch: { type: github_releases, repo: WordPress/WordPress, advisories: WordPress/WordPress }
+    scan: trivy
+    owner: catalog
+    notes: >-
+      Tenant WordPress runtime. Highest catalog CVE surface (core + the floating
+      `wordpress:` base). Watch WordPress core + PHP advisories.
+
+  - id: catalog-databases
+    name: catalog database images (MariaDB, MySQL, MongoDB, PostgreSQL)
+    tier: "C"
+    kind: image
+    pinned: "mariadb:10.11/11.8/12.3, mysql:8.0/8.4/9.7, mongo:7.0, postgres:18-trixie"
+    pin_source: "insulahq/application-catalog: mariadb/, mysql/, mongodb-7/, postgresql/ (chart values)"
+    repos: ["mariadb", "mysql", "mongo", "postgres"]
+    pin_check: false
+    watch: { type: manual }
+    scan: trivy
+    owner: catalog
+    notes: >-
+      Upstream official images the Official Catalog runs as tenant databases, on
+      floating minor tags. Fixes arrive with upstream rebuilds; the weekly image scan
+      reports them (image-cve-scan.yml, the Official Catalog section). Exact patch pins
+      were decided against (a bump and a test per upstream release, with no runtime test
+      setup); PostgreSQL alone pins its Debian release (18-trixie), because a silent move
+      to the next Debian can change the C library's sort order under existing indexes.
+
+  - id: catalog-golang122
+    name: catalog/golang-122 (tenant Go 1.22 runtime)
+    tier: "C"
+    kind: image
+    pinned: "golang:1.22-alpine"
+    pin_source: "insulahq/application-catalog: golang-122/Dockerfile"
+    repos: ["ghcr.io/insulahq/application-catalog/golang-122"]
+    pin_check: false
+    watch: { type: manual }
+    scan: trivy
+    owner: catalog
+    notes: >-
+      Go 1.22 left upstream support in February 2025: its stdlib gets no more fixes, so
+      a CVE in it stays until the runtime moves to a supported Go release.
+
+  # ───────────────────────────── Tier X — External (consumed) ─────────────────────────────
+  - id: dex
+    name: Dex OIDC (IdP — dev/staging only)
+    tier: "X"
+    kind: external
+    pinned: "v2.46.1"
+    pin_source: k8s/overlays/dind/dex/deployment.yaml
+    pin_check: true
+    repos: [dexidp/dex]
+    watch: { type: github_releases, repo: dexidp/dex, advisories: dexidp/dex }
+    scan: trivy
+    owner: external
+    dev_only: true
+    notes: Auth IdP for dev/staging ONLY (never production — ADR-022). Production IAM is operator-supplied. Auth-critical → watch despite external.
+
+  - id: powerdns
+    name: PowerDNS (authoritative DNS — external service)
+    tier: "X"
+    kind: external
+    pinned: external
+    pin_source: docs/architecture/adr
+    pin_check: false
+    watch: { type: github_releases, repo: PowerDNS/pdns, advisories: PowerDNS/pdns }
+    scan: manual
+    owner: external
+    notes: Consumed via REST API (ADR-022). We do not deploy it; watch advisories + coordinate with the DNS project.
+
+  - id: netbird
+    name: NetBird (VPN mesh underlay — external/optional)
+    tier: "X"
+    kind: external
+    pinned: external
+    pin_source: docs/operations/CHOOSING_YOUR_UNDERLAY.md
+    pin_check: false
+    watch: { type: github_releases, repo: netbirdio/netbird, advisories: netbirdio/netbird }
+    scan: manual
+    owner: external
+    notes: One optional mesh underlay (ADR-022; not a hard dep). Watch advisories; operator owns deployment.
+
+  # ───────────────────────────── Dev-only fixtures (not in production installs) ─────────────────────────────
+  - id: dev-versitygw
+    name: versitygw (dev and lab S3 fixture)
+    tier: "3"
+    kind: image
+    pinned: "v1.12.0"
+    pin_source: k8s/dev/s3/s3.yaml
+    pin_check: true
+    repos: [versity/versitygw]
+    watch: { type: github_releases, repo: versity/versitygw, advisories: versity/versitygw }
+    scan: trivy
+    owner: platform
+    dev_only: true
+    notes: >-
+      S3 endpoint for backup-target testing (posix backend: buckets are directories,
+      objects are files). Never deployed to real clusters. The same pin is copied into the
+      VM lab, which nothing else drift-checks — bump them together:
+      scripts/vm-integration-tests/lib/lab-svc.sh (LAB_S3_IMAGE; the lab replaces its
+      container on the next `lab.sh up svc`), net-services.sh and start.sh. Replaced MinIO,
+      whose minio/minio and minio/mc images stopped pulling without credentials.
+
+  - id: dev-samba
+    name: dperson/samba (dev CIFS fixture)
+    tier: "3"
+    kind: image
+    pinned: "latest"
+    pin_source: k8s/dev/samba/samba.yaml
+    pin_check: false
+    repos: [dperson/samba]
+    watch: { type: dockerhub, repo: dperson/samba, advisories: samba-team/samba }
+    scan: trivy
+    owner: platform
+    dev_only: true
+    notes: Dev-only CIFS endpoint for blob-store/backup testing. Floating :latest (dev acceptable).
+
+  - id: dev-atmoz-sftp
+    name: atmoz/sftp (dev SFTP fixture)
+    tier: "3"
+    kind: image
+    pinned: "debian"
+    pin_source: k8s/dev/sftp/sftp.yaml
+    pin_check: false
+    repos: [atmoz/sftp]
+    watch: { type: dockerhub, repo: atmoz/sftp, advisories: openssh/openssh-portable }
+    scan: trivy
+    owner: platform
+    dev_only: true
+    notes: Dev-only SFTP endpoint; the lab's SFTP backup target runs the same image. Production SFTP is the first-party sftp-gateway. Floating :debian, the tag atmoz rebuilds (dev acceptable); not alpine, whose musl OpenSSH without PAM is the build CVE-2026-123158 affects.
+
+  - id: dev-socat
+    name: alpine/socat (dev oauth patch fixture)
+    tier: "3"
+    kind: image
+    pinned: "1.8.1.3"
+    pin_source: k8s/overlays/dind/bulwark/oauth-patch.yaml
+    pin_check: true
+    repos: [alpine/socat]
+    watch: { type: dockerhub, repo: alpine/socat, advisories: alpine/socat }
+    scan: trivy
+    owner: platform
+    dev_only: true
+    notes: Dev-only socat shim for the Bulwark oauth patch.

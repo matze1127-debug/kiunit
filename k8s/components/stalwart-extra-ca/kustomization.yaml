@@ -1,0 +1,35 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Stalwart trusts an extra CA (stalwart-extra-ca-trust) AND may reach a private
+# ACME directory on Pebble's port 14000 — what the throw-away VM tier's Pebble needs.
+# A private CA on 443 (the local lab's step-ca) only needs stalwart-extra-ca-trust.
+
+components:
+  - ../stalwart-extra-ca-trust
+
+patches:
+  # Trusting the CA is necessary but not sufficient: the base NetworkPolicy only
+  # permits egress on 443/80 (all public Let's Encrypt needs), so a private ACME
+  # directory on any other port is silently dropped. The failure looks exactly
+  # like a trust problem — `HTTP error: error sending request` — which is why
+  # this belongs in the same component as the CA, not somewhere else.
+  #
+  # JSON6902 `add` to /spec/egress/-, NOT a strategic merge. `egress` is a list
+  # with no merge key, so a strategic-merge patch REPLACES it wholesale: the
+  # first version of this dropped every other rule and left the pod with 14000
+  # as its only permitted egress — no DNS, no SMTP, no platform-api. Caught by
+  # rendering the overlay and diffing the port list.
+  - target:
+      kind: NetworkPolicy
+      name: stalwart-mail
+    patch: |-
+      - op: add
+        path: /spec/egress/-
+        value:
+          to: []
+          ports:
+            - protocol: TCP
+              # Pebble's default ACME directory port. A private ACME server on a
+              # different port needs this changed to match.
+              port: 14000

@@ -1,0 +1,485 @@
+name: Build Images
+
+on:
+  push:
+    branches: [development]
+    paths:
+      - 'backend/**'
+      - 'frontend/admin-panel/**'
+      - 'frontend/tenant-panel/**'
+      - 'packages/api-contracts/**'
+      # NOTE: images/firewall-reconciler/** and images/tenant-backup-tools/** used
+      # to be listed here only to bump those DaemonSets' deploy-rev annotation.
+      # They are now pinned to immutable tags by their own ci-*.yml (via
+      # pin-image-tag.sh), which both rolls them and advances development, so
+      # build-deploy no longer needs to fire on them.
+      - '.github/workflows/build-deploy.yml'
+      # Infra-only commits also need to reach the staging cluster via Flux (through the development branch). Without
+      # these paths, k8s/** changes (LimitRanges, manifests) and scripts/**
+      # changes never hit the update-development-version job, so origin/development
+      # never fast-forwards and Flux can't see them. Build-* jobs gate on
+      # their own dorny/paths-filter so this is cheap when no images need
+      # building — only update-development-version actually runs to advance
+      # the development branch.
+      - 'k8s/**'
+      - 'scripts/**'
+      # The release key is baked into the backend image (backend/Dockerfile).
+      - 'platform/cosign.pub'
+      # Exclude the files that update-development-version itself rewrites.
+      # Without these `!` patterns the auto-pin commit (which only touches
+      # these three files) could re-trigger build-deploy → rebuild → new
+      # auto-pin → infinite loop. (A GITHUB_TOKEN push already won't
+      # re-trigger a workflow, so this is belt-and-suspenders.) The pin is
+      # committed straight to `development`, which the DEV cluster's Flux
+      # tracks — no propagation step (ADR-053).
+      - '!k8s/overlays/development/kustomization.yaml'
+      - '!k8s/overlays/development/platform-version-patch.yaml'
+      - '!k8s/overlays/development/deploy-rev-patch.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write   # Trivy SARIF upload (build-* jobs)
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/${{ github.repository }}
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      admin_panel: ${{ steps.filter.outputs.admin_panel }}
+      tenant_panel: ${{ steps.filter.outputs.tenant_panel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Full history — NOT an optimization opportunity. dorny/paths-filter
+          # hunts for merge-base(main, development), which is ANCIENT here
+          # (dev→main promotes are tree-snapshot commits, never merges), so a
+          # shallow clone triggers iterative `fetch --deepen` calls that race
+          # the shallow file ("fatal: shallow file has changed since we read
+          # it" — flaked live 2026-07-25). One full fetch is deterministic.
+          fetch-depth: 0
+      - id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        with:
+          filters: |
+            backend:
+              - 'backend/**'
+              - 'packages/api-contracts/**'
+              # Baked into the image (backend/Dockerfile): the join line pins
+              # join-node.sh by its hash, and the script carries the key.
+              - 'scripts/join-node.sh'
+              - 'platform/cosign.pub'
+            admin_panel:
+              - 'frontend/admin-panel/**'
+              - 'packages/api-contracts/**'
+              - 'packages/ui-restore-cart/**'
+            tenant_panel:
+              - 'frontend/tenant-panel/**'
+              - 'packages/api-contracts/**'
+              - 'packages/ui-restore-cart/**'
+
+  build-backend:
+    name: Build Backend
+    needs: changes
+    if: needs.changes.outputs.backend == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      timestamp_tag: ${{ steps.tag.outputs.timestamp_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE_PREFIX }}/backend
+          tags: |
+            type=sha,prefix=
+            type=raw,value=latest
+            type=raw,value={{date 'YYYYMMDDHHmmss'}}-{{sha}}
+
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: .
+          file: backend/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4
+        with:
+          sarif_file: trivy-results.sarif
+          category: backend
+
+      - name: Trivy gate (untracked fixable CRITICAL)
+        uses: ./.github/actions/trivy-gate
+        with:
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+
+      - id: tag
+        name: Extract timestamp tag (for kustomization.yaml pin)
+        env:
+          ALL_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          # Pick the YYYYMMDDHHmmss-SHA tag (skip "latest" + bare-sha).
+          # Pattern: ${IMG}:<14 digits>-<7+ hex chars>
+          ts_tag=$(echo "$ALL_TAGS" | grep -oE ':[0-9]{14}-[0-9a-f]{7,}' | head -1 | sed 's/^://')
+          if [[ -z "$ts_tag" ]]; then
+            echo "::error::could not extract timestamp tag from: $ALL_TAGS"; exit 1
+          fi
+          echo "timestamp_tag=${ts_tag}" >> "$GITHUB_OUTPUT"
+          echo "backend timestamp tag → ${ts_tag}"
+
+  build-admin-panel:
+    name: Build Admin Panel
+    needs: changes
+    if: needs.changes.outputs.admin_panel == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      timestamp_tag: ${{ steps.tag.outputs.timestamp_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE_PREFIX }}/admin-panel
+          tags: |
+            type=sha,prefix=
+            type=raw,value=latest
+            type=raw,value={{date 'YYYYMMDDHHmmss'}}-{{sha}}
+
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: .
+          file: frontend/admin-panel/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4
+        with:
+          sarif_file: trivy-results.sarif
+          category: admin-panel
+
+      - name: Trivy gate (untracked fixable CRITICAL)
+        uses: ./.github/actions/trivy-gate
+        with:
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+
+      - id: tag
+        name: Extract timestamp tag
+        env:
+          ALL_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          ts_tag=$(echo "$ALL_TAGS" | grep -oE ':[0-9]{14}-[0-9a-f]{7,}' | head -1 | sed 's/^://')
+          [[ -z "$ts_tag" ]] && { echo "::error::no timestamp tag in $ALL_TAGS"; exit 1; }
+          echo "timestamp_tag=${ts_tag}" >> "$GITHUB_OUTPUT"
+          echo "admin-panel timestamp tag → ${ts_tag}"
+
+  build-tenant-panel:
+    name: Build Tenant Panel
+    needs: changes
+    if: needs.changes.outputs.tenant_panel == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      timestamp_tag: ${{ steps.tag.outputs.timestamp_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE_PREFIX }}/tenant-panel
+          tags: |
+            type=sha,prefix=
+            type=raw,value=latest
+            type=raw,value={{date 'YYYYMMDDHHmmss'}}-{{sha}}
+
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: .
+          file: frontend/tenant-panel/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4
+        with:
+          sarif_file: trivy-results.sarif
+          category: tenant-panel
+
+      - name: Trivy gate (untracked fixable CRITICAL)
+        uses: ./.github/actions/trivy-gate
+        with:
+          image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+
+      - id: tag
+        name: Extract timestamp tag
+        env:
+          ALL_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          ts_tag=$(echo "$ALL_TAGS" | grep -oE ':[0-9]{14}-[0-9a-f]{7,}' | head -1 | sed 's/^://')
+          [[ -z "$ts_tag" ]] && { echo "::error::no timestamp tag in $ALL_TAGS"; exit 1; }
+          echo "timestamp_tag=${ts_tag}" >> "$GITHUB_OUTPUT"
+          echo "tenant-panel timestamp tag → ${ts_tag}"
+
+  # Tag strategy:
+  # - SHA:          for traceability (e.g., a1b2c3d)
+  # - latest:       consumed by dev environment
+  # - timestamp-SHA: consumed by staging Flux Image Automation
+  #                  (matches image-policies.yaml regex pattern)
+  #
+  # Production uses pinned semver tags from release.yml — never :latest.
+  #
+  # Per-job path filters via dorny/paths-filter mean a frontend-only change
+  # no longer rebuilds the backend image (and vice versa). api-contracts
+  # changes still trigger all three since they're a shared dependency.
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Commit the resolved short-SHA into platform-version-patch.yaml on
+  # the development overlay, so the backend's /api/v1/admin/platform/version
+  # endpoint returns the real running version instead of "unknown".
+  #
+  # Runs after images are pushed, on the `development` branch (ADR-053). Pins
+  # land directly on `development`, which the DEV cluster's Flux tracks — no
+  # cross-branch propagation. Loop prevention: the negative-path filter on
+  # `on.push.paths` (the auto-pin commit only touches the three excluded
+  # development-overlay files) plus the fact that a GITHUB_TOKEN push never
+  # re-triggers a workflow.
+  update-development-version:
+    name: Update development platform-version
+    runs-on: ubuntu-latest
+    needs: [build-backend, build-admin-panel, build-tenant-panel]
+    # Serialize concurrent pin commits. Two main-branch pushes within
+    # the same ~5-min build window both end up here trying to overwrite
+    # the same three lines in the same three files with DIFFERENT values
+    # (the per-commit short-SHA and per-image timestamp tag). git rebase
+    # cannot 3-way-merge those — the conflict is genuine, not a
+    # transient race. Queueing this job (NOT cancelling) lets each
+    # commit's pin land in turn against a clean parent. Image builds
+    # above us still run in parallel; only the ~2s pin commit serializes.
+    # See project_backups_real_bugs_fixed_2026_05_22 + the 2026-05-26
+    # 2a3e9fd3 incident for the failure mode this prevents.
+    concurrency:
+      # PER-IMAGE group. A single shared `pin-development-${{ github.ref }}` group
+      # across seven workflows loses pins: GitHub keeps at most ONE pending job per
+      # group and cancels the rest, and `cancel-in-progress: false` only protects a
+      # RUNNING job, not a queued one. That silently dropped the tenant-backup-tools
+      # digest pin on 2026-08-07 when five workflows fired together. Serialising was
+      # never the safety mechanism anyway — both pin-image-tag.sh and
+      # apply-development-pin.sh carry a reset/re-apply/retry loop against
+      # origin/development precisely because concurrent pins are expected.
+      group: pin-development-platform-${{ github.ref }}
+      cancel-in-progress: false
+    # always() so skipped builds (paths filter) don't skip the pin; but a FAILED
+    # build — a test, or the Trivy gate on a fixable CRITICAL — stops it, or DEV
+    # would get the images that passed next to the old one that did not, under a
+    # version stamp naming the new commit.
+    if: |
+      always() &&
+      !contains(needs.*.result, 'failure') &&
+      github.ref == 'refs/heads/development' &&
+      !contains(github.event.head_commit.message, '[skip version]')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute version
+        id: version
+        run: |
+          # Use short-sha of the commit that triggered this build.
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          # platform/VERSION is the canonical CalVer base (ADR-045 Decision 5);
+          # between tags CI appends the sha for the development cluster. Fall
+          # back to the latest tag, then 0.0.0, only if the file is absent.
+          if [ -f platform/VERSION ]; then
+            # tr -d strips the trailing newline ConfigMap-style files carry —
+            # load-bearing: it also neutralises any GITHUB_OUTPUT newline-
+            # injection from the file content. Don't remove.
+            BASE=$(tr -d '[:space:]' < platform/VERSION)
+          fi
+          if [ -z "${BASE:-}" ]; then
+            BASE=$(git describe --tags --abbrev=0 --match 'v*.*.*' 2>/dev/null | sed 's/^v//')
+            : "${BASE:=0.0.0}"
+          fi
+          VERSION="${BASE}-${SHORT_SHA}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Development version → ${VERSION}"
+
+      # Refuse to move the pin BACKWARDS.
+      #
+      # This job writes whatever ITS run built, and the recovery loop below
+      # re-applies those same values after a reset. Correct when builds finish
+      # in the order they started; wrong when they do not. On 2026-08-30 a build
+      # that took 90 minutes finished after three newer ones and pinned its own,
+      # oldest images over them — DEV silently rolled back three merges,
+      # including a fix for an unauthenticated request that could OOM the
+      # ingress, and nothing reported it for 25 minutes.
+      #
+      # Concurrency groups serialise the writes; they do not order them by
+      # content. This does. See .github/scripts/pin-would-regress.sh.
+      - name: Skip if the pin would regress
+        id: regress
+        run: |
+          if ./.github/scripts/pin-would-regress.sh; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply development pin
+        if: steps.regress.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BRANCH: ${{ github.ref_name }}
+          BACKEND_TAG: ${{ needs.build-backend.outputs.timestamp_tag }}
+          ADMIN_TAG: ${{ needs.build-admin-panel.outputs.timestamp_tag }}
+          TENANT_TAG: ${{ needs.build-tenant-panel.outputs.timestamp_tag }}
+        run: |
+          # All three pin files are written by a single idempotent script
+          # so the Commit + push step can re-invoke it after a rebase
+          # reset (see that step's recovery loop for why we don't try to
+          # git-rebase the pin commit).
+          ./.github/scripts/apply-development-pin.sh
+
+      - name: Commit + push (with reset-and-reapply on race)
+        if: steps.regress.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BRANCH: ${{ github.ref_name }}
+          BACKEND_TAG: ${{ needs.build-backend.outputs.timestamp_tag }}
+          ADMIN_TAG: ${{ needs.build-admin-panel.outputs.timestamp_tag }}
+          TENANT_TAG: ${{ needs.build-tenant-panel.outputs.timestamp_tag }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          stage_and_commit() {
+            if git diff --quiet k8s/overlays/development/; then
+              echo "No change — skipping commit."
+              return 1   # caller treats this as a clean exit-0 from the loop
+            fi
+            git add \
+              k8s/overlays/development/platform-version-patch.yaml \
+              k8s/overlays/development/deploy-rev-patch.yaml \
+              k8s/overlays/development/kustomization.yaml
+            # No [skip ci] — loop prevention is the path filter (the auto-pin
+            # commit only touches the three excluded files) + the fact that a
+            # GITHUB_TOKEN push never re-triggers a workflow. The pin lands
+            # directly on `development`, which the DEV cluster's Flux tracks.
+            git commit -m "chore(development): pin platform-version to ${VERSION}"
+            return 0
+          }
+
+          # Race-recovery loop.
+          #
+          # The auto-pin commit overwrites three files with values that
+          # are a pure function of (VERSION, image timestamp tags), both
+          # known up-front for this workflow run. So if our push loses a
+          # race to a concurrent auto-pin job, we don't try to git-rebase
+          # our commit onto the new HEAD (that would conflict on every
+          # rewritten line — same base byte, two different new values).
+          # Instead: `git reset --hard origin/development`, re-run the pin
+          # script against the new HEAD, recommit, and retry the push.
+          # The pin is idempotent, so this always converges.
+          #
+          # Concurrency-group on this job (see job-level `concurrency:`)
+          # already serializes the common case; this loop is a belt-and-
+          # braces for cross-workflow collisions (workflow_dispatch reruns,
+          # human edits to the three files, etc.).
+          set +e
+          stage_and_commit
+          had_changes=$?
+          if [[ $had_changes -ne 0 ]]; then exit 0; fi
+
+          for attempt in 1 2 3 4; do
+            git push origin HEAD:development
+            push_rc=$?
+            if [[ $push_rc -eq 0 ]]; then
+              echo "push succeeded on attempt $attempt"
+              exit 0
+            fi
+            echo "push attempt $attempt rejected (rc=$push_rc) — reset to origin/development + re-apply pin"
+            git fetch origin development
+            git reset --hard origin/development
+            # Re-check AFTER the reset. Whoever won the race may have pinned a
+            # commit that already contains ours, in which case re-applying our
+            # older values here is exactly the rollback this guard exists to
+            # prevent — the pre-step check ran against the previous HEAD and
+            # cannot know that.
+            if ./.github/scripts/pin-would-regress.sh; then
+              echo "the winning pin already contains this commit — leaving it alone"
+              exit 0
+            fi
+            ./.github/scripts/apply-development-pin.sh
+            stage_and_commit
+            had_changes=$?
+            if [[ $had_changes -ne 0 ]]; then
+              # After reset+reapply, our pin is already on origin/development
+              # (another job landed an identical-content pin first, or
+              # this commit's images are already pinned from a prior
+              # workflow_dispatch). Either way, we're done.
+              echo "after reset+reapply the pin matches origin/development — nothing to push"
+              exit 0
+            fi
+          done
+          echo "::error::push failed after 4 attempts with reset-and-reapply — development is moving faster than we can land the auto-pin. Check for a build-deploy loop or a runaway pusher."
+          exit 1
+          # ADR-053: the pin lands directly on `development` (the DEV cluster's
+          # Flux source). There is no main→development propagation — code flows
+          # the other way (development → main via reviewed PR after DEV testing).

@@ -1,0 +1,35 @@
+# CrowdSec local-API Deployment — platform-wide IP-reputation gate.
+#
+# Consumed by the Traefik bouncer plugin
+# (github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin) loaded into
+# the Traefik DaemonSet via scripts/bootstrap.sh's install_traefik
+# helm flags. The `crowdsec@traefik` Middleware (k8s/base/traefik/
+# middlewares-crowdsec.yaml) is referenced by every panel + tenant
+# IngressRoute the platform emits.
+#
+# Bouncer key Secret (`crowdsec-bouncer-key`) is generated imperatively
+# by scripts/bootstrap.sh — it's a per-cluster secret, not committed
+# anywhere in git. The Deployment env reads BOUNCER_KEY_traefik from
+# that Secret so CrowdSec auto-registers the bouncer at first start.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: crowdsec
+
+resources:
+  - namespace.yaml
+  # Community-blocklist (CAPI) opt-in switch. Flux creates it once and then
+  # leaves it alone so an operator toggle in the admin panel sticks.
+  - capi-config.yaml
+  - deployment.yaml
+  # NOTE: the log-processing agent is NOT here. It needs a hostPath, which
+  # this namespace's `baseline` Pod Security level forbids, so it lives in
+  # k8s/base/crowdsec-agent (namespace platform-system).
+  - networkpolicy.yaml
+
+# The LAPI alert table is bounded by `db_config.flush` (max_age 7d /
+# max_items 5000), set explicitly by the seed-config init container in
+# deployment.yaml. It used to be a `crowdsec-retention` CronJob; that was
+# removed after it was found never to have succeeded once in 29
+# days on production — it called `cscli alerts delete --older-than`, a flag
+# that does not exist in v1.7.8.

@@ -1,0 +1,213 @@
+# Daily dump of platform-relevant cluster state. Runs at 03:00, after
+# etcd-snapshot + pg-dump so all three slots don't collide.
+#
+# Captures the "soft" config the operator would need to rebuild a
+# lookalike cluster from scratch: namespace + ingress + cronjob +
+# service inventory plus platform-owned CRDs. Secret *data* is NOT
+# included — only names and types. If operators need a secret restore
+# they have etcd.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cluster-state-backup
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: dr-backup
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cluster-state-backup
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces", "services", "configmaps", "persistentvolumeclaims", "persistentvolumes"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    # Metadata only — do NOT give `get` (reads decrypted data). list
+    # returns Items with data fields empty unless `get` is granted.
+    verbs: ["list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "networkpolicies"]
+    verbs: ["get", "list"]
+  - apiGroups: ["batch"]
+    resources: ["cronjobs", "jobs"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["longhorn.io"]
+    resources: ["volumes", "backuptargets", "recurringjobs", "nodes"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cluster-state-backup
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-state-backup
+subjects:
+  - kind: ServiceAccount
+    name: cluster-state-backup
+    namespace: platform
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: platform-cluster-state-backup
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: dr-backup
+    insula.host/backup-health-watch: "true"
+    insula.host/backup-category: "dr"
+    insula.host/backup-severity: "critical"
+    insula.host/depends-on: "backup-credentials"
+  annotations:
+    insula.host/backup-display-name: "Cluster state backup"
+spec:
+  # Suspended by default. The longhorn-reconciler unsuspends DR CronJobs
+  # when a backup target is activated (Settings → Backups → Active) and
+  # re-suspends them when the active target is cleared. Without a
+  # backup-credentials Secret these jobs fail with CreateContainerConfigError.
+  suspend: true
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  startingDeadlineSeconds: 3600
+  jobTemplate:
+    # The backup-health watcher selects JOBS, not CronJobs, and the CronJob
+    # controller copies ONLY spec.jobTemplate.metadata onto the Jobs it
+    # creates — labels on the CronJob's own metadata never reach them.
+    # Proven on DEV: three labelled CronJobs firing normally,
+    # `kubectl get jobs -A -l insula.host/backup-health-watch=true` empty.
+    # Keep this block in sync with the CronJob-level labels above.
+    metadata:
+      labels:
+        insula.host/backup-health-watch: "true"
+        insula.host/backup-category: "dr"
+        insula.host/backup-severity: "critical"
+      annotations:
+        insula.host/backup-display-name: "Cluster state backup"
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 604800
+      template:
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: cluster-state-backup
+          containers:
+            - name: cluster-state
+              # alpine/k8s bundles kubectl + aws + jq. bitnami/kubectl
+              # pinned tags sunsetted from Docker Hub in 2026.
+              image: alpine/k8s:1.36.7
+              imagePullPolicy: IfNotPresent
+              # Operator-set retention, written by platform-api into a ConfigMap
+              # it owns EXCLUSIVELY — Flux is given no manifest for it.
+              #
+              # Putting the value in this CronJob's own spec instead would put
+              # Flux and the platform in a tug-of-war over the field: Flux owns
+              # this object and reverts anything it did not apply, which is
+              # exactly how the mail snapshot's retention was silently reset on
+              # every reconcile before it moved to this pattern.
+              #
+              # `optional: true` so an absent ConfigMap is not a crash: the
+              # script's own default applies until the platform writes one.
+              envFrom:
+                - configMapRef:
+                    name: cluster-state-backup-retention
+                    optional: true
+              env:
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom: { secretKeyRef: { name: backup-credentials, key: AWS_ACCESS_KEY_ID } }
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom: { secretKeyRef: { name: backup-credentials, key: AWS_SECRET_ACCESS_KEY } }
+                - name: AWS_ENDPOINT_URL
+                  valueFrom: { secretKeyRef: { name: backup-credentials, key: AWS_ENDPOINTS } }
+                - name: AWS_DEFAULT_REGION
+                  valueFrom: { secretKeyRef: { name: backup-credentials, key: S3_REGION } }
+                - name: S3_BUCKET
+                  valueFrom: { secretKeyRef: { name: backup-credentials, key: S3_BUCKET } }
+                - name: S3_PATH_PREFIX
+                  valueFrom: { secretKeyRef: { name: backup-credentials, key: S3_PATH_PREFIX } }
+                # "true" when the credentials point at the backup-rclone-shim
+                # (no wildcard DNS → virtual-hosted bucket addressing can't
+                # resolve). optional: pre-bridge Secrets lack the key.
+                - name: S3_FORCE_PATH_STYLE
+                  valueFrom: { secretKeyRef: { name: backup-credentials, key: S3_FORCE_PATH_STYLE, optional: true } }
+              command: [/bin/sh, -c]
+              args:
+                - |
+                  set -euo pipefail
+                  # alpine/k8s already has kubectl + aws + tar + gzip.
+                  # No install step required.
+                  # Shim endpoint has no wildcard DNS — force path-style
+                  # bucket addressing when the reconciler says so.
+                  if [ "$${S3_FORCE_PATH_STYLE:-}" = "true" ]; then
+                    export AWS_CONFIG_FILE=/tmp/aws-config
+                    printf '[default]\ns3 =\n  addressing_style = path\n' > "$${AWS_CONFIG_FILE}"
+                  fi
+                  OUT=$(mktemp -d)
+                  STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+                  PREFIX="$${S3_PATH_PREFIX:+$${S3_PATH_PREFIX}/}cluster-state"
+                  KEY="$${PREFIX}/cluster-state-$${STAMP}.tar.gz"
+
+                  # Platform-wide inventory. Output captures enough to
+                  # rebuild the surface — Deployments, Services,
+                  # Ingresses, CronJobs, NetworkPolicies, ConfigMaps,
+                  # PVCs/PVs, and Longhorn CRs. Secret metadata only,
+                  # not contents.
+                  dump() {
+                    local name=$1; shift
+                    kubectl "$@" -o yaml 2>/dev/null > "$${OUT}/$${name}.yaml" || true
+                  }
+                  dump namespaces               get ns
+                  dump deployments              get deploy -A
+                  dump statefulsets             get sts -A
+                  dump daemonsets               get ds -A
+                  dump services                 get svc -A
+                  dump ingresses                get ing -A
+                  dump configmaps               get cm -A
+                  dump networkpolicies          get netpol -A
+                  dump cronjobs                 get cronjob -A
+                  dump pvcs                     get pvc -A
+                  dump pvs                      get pv
+                  dump longhorn-volumes         get volumes.longhorn.io -A
+                  dump longhorn-backuptargets   get backuptargets.longhorn.io -A
+                  dump longhorn-recurringjobs   get recurringjobs.longhorn.io -A
+                  # Secret names + types only.
+                  kubectl get secrets -A -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.type' \
+                    > "$${OUT}/secrets-inventory.txt" 2>/dev/null || true
+
+                  tar -czf "$${OUT}.tar.gz" -C "$${OUT}" .
+                  aws s3 cp --endpoint-url="$${AWS_ENDPOINT_URL}" \
+                    "$${OUT}.tar.gz" "s3://$${S3_BUCKET}/$${KEY}"
+                  echo "[cluster-state] wrote s3://$${S3_BUCKET}/$${KEY}"
+
+                  # Retain 14 newest bundles.
+                  aws s3 ls --endpoint-url="$${AWS_ENDPOINT_URL}" \
+                    "s3://$${S3_BUCKET}/$${PREFIX}/" \
+                    | awk '{print $4}' \
+                    | grep -E '^cluster-state-.*\.tar\.gz$' \
+                    | sort -r \
+                    | awk -v keep="$${RETENTION_COUNT:-14}" 'keep+0 >= 1 && NR > keep+0' \
+                    | while read -r f; do
+                        aws s3 rm --endpoint-url="$${AWS_ENDPOINT_URL}" \
+                          "s3://$${S3_BUCKET}/$${PREFIX}/$${f}"
+                      done
+                  echo "[cluster-state] done"
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi

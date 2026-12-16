@@ -1,0 +1,324 @@
+# security-probe — read-only host posture probe.
+#
+# One pod per node. Every 60s it:
+#   1. parses /etc/ssh/sshd_config (+ drop-in dir + Include),
+#   2. enumerates /sys/class/net for mesh interfaces (wt0,
+#      tailscale0, wg0) and reports peer counts via WireGuard
+#      proc (when present),
+#   3. samples /proc/net/nf_conntrack for recent denies — from its
+#      OWN procfs (hostNetwork: true shows the host's table; no
+#      hostPath, which kernels without the procfs table cannot mount),
+#   4. reads /etc/os-release, /proc/sys/kernel/osrelease,
+#      /proc/1 boot time, presence of fail2ban/sshguard, and
+#      whether OS security updates actually install (package +
+#      apt.conf.d / dnf automatic.conf setting + an enabled
+#      timer, read from timers.target.wants),
+#   5. WRITES exactly ONE ConfigMap (security-probe-<node>) in
+#      platform-system with the JSON snapshot in data.snapshot.
+#
+# Continuously, it also witnesses pod memory-cgroup OOM counters
+# (memory.events under /sys/fs/cgroup, read-only, via inotify) and
+# publishes them in the same ConfigMap at data.memcg. The backend's
+# node-health module uses them to say whether a killed container really
+# ran out of memory — exit 137 alone cannot tell (images/security-probe/
+# memcg.go).
+#
+# Every 15 minutes it also dials TCP 25, 465 and 587 on public mail
+# servers (images/security-probe/outboundmail.go) — open and close, no
+# SMTP — and publishes at data.outboundMail whether this node's provider
+# lets mail out. Node health and mail health read it: a provider that
+# drops outbound mail ports leaves nothing on the host to see, and every
+# send from the node just times out. Through hostNetwork the connection is
+# the node's own, which is what has to be measured.
+#
+# Security posture:
+#   * ALL mounts are readOnly: true.
+#   * capabilities.drop: [ALL]; nothing added.
+#   * runAsNonRoot is false (uid 0) ONLY because /etc/ssh/
+#     sshd_config and /proc/sys/kernel/* are root-readable on
+#     most distros; we cannot run as non-root and still read
+#     them. allowPrivilegeEscalation: false enforces no setuid.
+#   * privileged: false. hostPID: false. hostNetwork: true (mesh
+#     interface detection — see the comment on the field below).
+#     hostIPC: false. No /var/run/docker.sock, no kubeconfig.
+#   * readOnlyRootFilesystem: true so container can't drop
+#     unintended files even if compromised.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: security-probe
+  namespace: platform-system
+  labels:
+    app: security-probe
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  selector:
+    matchLabels:
+      app: security-probe
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: security-probe
+    spec:
+      serviceAccountName: security-probe
+      # hostNetwork is REQUIRED for mesh interface detection.
+      # Without it, the container's netns has no view of wt0 /
+      # tailscale0 / wg0, so net.InterfaceByName returns ENOENT
+      # and the Mesh Status tab reports empty IP / peer count
+      # despite /sys/class/net (hostPath) showing the interface
+      # name. Trade-off: hostNetwork pods bypass NetworkPolicy,
+      # so egress containment relies on the host nftables (which
+      # we manage via firewall-reconciler) plus container hardening
+      # (distroless, drop ALL caps, readOnly rootfs, no shell).
+      # The NetworkPolicy is kept as documented intent + protection
+      # if hostNetwork ever flips back to false.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # Tolerate control-plane and platform taints — the probe
+      # must cover every node.
+      tolerations:
+        - operator: Exists
+      priorityClassName: system-node-critical
+      containers:
+        - name: probe
+          image: ghcr.io/insulahq/insula/security-probe:latest # {"$imagepolicy": "flux-system:security-probe"}
+          imagePullPolicy: Always
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # Loop interval (seconds). Default 60 in binary.
+            - name: PROBE_INTERVAL_SECONDS
+              value: "60"
+            # Outbound mail check interval (seconds). Default 900 in binary.
+            # The targets default in the binary too; override with
+            # OUTBOUND_MAIL_PROBE_TARGETS ("25=host,host;465=…;587=…",
+            # empty = off) where public mail servers are not reachable by
+            # design.
+            - name: OUTBOUND_MAIL_PROBE_INTERVAL_SECONDS
+              value: "900"
+          ports:
+            - name: healthz
+              containerPort: 8082
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+            initialDelaySeconds: 30
+            periodSeconds: 60
+            failureThreshold: 3
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8082
+            initialDelaySeconds: 5
+            periodSeconds: 30
+            failureThreshold: 3
+            timeoutSeconds: 5
+          securityContext:
+            capabilities:
+              drop: ["ALL"]
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 5m
+              memory: 32Mi
+            limits:
+              cpu: 50m
+              memory: 96Mi
+          volumeMounts:
+            # Narrowed from /etc/ssh (Directory) to the specific files
+            # we read. Excludes ssh_host_*_key private keys from the
+            # container surface entirely — defense-in-depth even though
+            # the binary never opens them.
+            - name: etc-sshd-config
+              mountPath: /host/etc/ssh/sshd_config
+              readOnly: true
+            - name: etc-sshd-config-dir
+              mountPath: /host/etc/ssh/sshd_config.d
+              readOnly: true
+            - name: etc-os-release
+              mountPath: /host/etc/os-release
+              readOnly: true
+            - name: proc-sys-kernel-osrelease
+              mountPath: /host/proc/sys/kernel/osrelease
+              readOnly: true
+            # /proc/net narrowed to the specific files the probe
+            # reads. Excludes /proc/net/tcp, /proc/net/udp,
+            # /proc/net/arp etc. which would expose tenant connection
+            # state cluster-wide.
+            #
+            # /proc/net/wireguard is INTENTIONALLY NOT mounted: the
+            # file is created by the WireGuard kernel module. On
+            # nodes without the module loaded, hostPath FileOrCreate
+            # cannot create a file in /proc (procfs rejects writes),
+            # which would crashloop the DaemonSet. The probe's
+            # mesh.go gracefully handles ENOENT on this path — peer
+            # counts simply report null when unavailable. Operators
+            # using WireGuard mesh on every node can re-add this
+            # mount with a `type: File` to assert presence.
+            - name: proc-stat
+              mountPath: /host/proc/stat
+              readOnly: true
+            - name: sys-class-net
+              mountPath: /host/sys/class/net
+              readOnly: true
+            - name: usr-sbin
+              mountPath: /host/usr/sbin
+              readOnly: true
+            - name: usr-bin
+              mountPath: /host/usr/bin
+              readOnly: true
+            # HARDEN-002 inputs. The check needs all three of package, periodic
+            # setting and enabled timer — a binary alone patches nothing — and
+            # the mounts are an allowlist, so a path that is not here reads as
+            # absent and the check reports false on EVERY node, forever. That is
+            # not hypothetical: it is what happened when the check was first
+            # rewritten with only the binary mounts present.
+            - name: etc-apt-conf-d
+              mountPath: /host/etc/apt/apt.conf.d
+              readOnly: true
+            - name: etc-dnf
+              mountPath: /host/etc/dnf
+              readOnly: true
+            # systemd enablement is a symlink under a timers.target.wants dir —
+            # readable, unlike `systemctl is-enabled`, which this container
+            # cannot call. Both the admin and vendor-preset locations count.
+            - name: etc-systemd-timers-wants
+              mountPath: /host/etc/systemd/system/timers.target.wants
+              readOnly: true
+            - name: usr-lib-systemd-timers-wants
+              mountPath: /host/usr/lib/systemd/system/timers.target.wants
+              readOnly: true
+            # KERNEL-002: one directory per installed kernel. Compared against
+            # /proc/sys/kernel/osrelease to tell whether a reboot would change
+            # the running kernel. NOT /var/run/reboot-required — that file is
+            # empty (so a FileOrCreate mount is indistinguishable from the real
+            # flag) and reading it without creating it means mounting /run,
+            # which holds credentials/ and secrets/.
+            - name: usr-lib-modules
+              mountPath: /host/usr/lib/modules
+              readOnly: true
+            # firewall.conf ONLY. /etc/hosting-platform is /etc/insula, which
+            # holds the platform's credential files — never mount the root.
+            # Its own directory (2026.10.7+), plus the old single file as a
+            # fallback for a node that has not run host-migration
+            # 2026.10.7/0001 yet. Drop the fallback once every supported
+            # upgrade path has run it (ROADMAP R23b).
+            - name: firewall-conf-dir
+              mountPath: /host/etc/hosting-platform/firewall
+              readOnly: true
+            - name: firewall-conf-legacy
+              mountPath: /host/etc/hosting-platform/firewall.conf
+              readOnly: true
+            # fail2ban sqlite state — READ-ONLY; the probe opens it with
+            # mode=ro&immutable=1 (no locks, no -wal/-shm). We never mount
+            # the fail2ban control socket: that would be a write channel.
+            - name: var-lib-fail2ban
+              mountPath: /host/var/lib/fail2ban
+              readOnly: true
+            # OOM witness (memcg.go): every pod's and container's
+            # memory.events. Read-only — the cgroup tree holds resource
+            # counters, no credentials, and nothing here can write to it.
+            # The whole tree, not just kubepods: the witness needs
+            # cgroup.controllers at the root to tell v2 from v1, and the
+            # kubepods directory is named differently per cgroup driver
+            # (kubepods.slice vs kubepods) — a `Directory` mount of either one
+            # would crashloop the DaemonSet on nodes using the other.
+            - name: sys-fs-cgroup
+              mountPath: /host/sys/fs/cgroup
+              readOnly: true
+      volumes:
+        - name: var-lib-fail2ban
+          hostPath:
+            path: /var/lib/fail2ban
+            type: DirectoryOrCreate
+        # Directory, not DirectoryOrCreate: every supported OS mounts
+        # cgroup2 here, and creating it on a host that does not would hide
+        # the problem. The witness reports "unavailable" on a v1 host.
+        - name: sys-fs-cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        - name: etc-sshd-config
+          hostPath:
+            path: /etc/ssh/sshd_config
+            type: FileOrCreate
+        - name: etc-sshd-config-dir
+          hostPath:
+            path: /etc/ssh/sshd_config.d
+            type: DirectoryOrCreate
+        - name: etc-os-release
+          hostPath:
+            path: /etc/os-release
+            type: File
+        - name: proc-sys-kernel-osrelease
+          hostPath:
+            path: /proc/sys/kernel/osrelease
+            type: File
+        - name: proc-stat
+          hostPath:
+            path: /proc/stat
+            type: File
+        - name: sys-class-net
+          hostPath:
+            path: /sys/class/net
+            type: Directory
+        - name: usr-sbin
+          hostPath:
+            path: /usr/sbin
+            type: DirectoryOrCreate
+        - name: usr-bin
+          hostPath:
+            path: /usr/bin
+            type: DirectoryOrCreate
+        # DirectoryOrCreate, matching /var/lib/fail2ban and sshd_config.d: these
+        # are per-distro paths (apt.conf.d on Debian/Ubuntu, dnf on the RHEL
+        # family) and `type: Directory` would crashloop the DaemonSet on the
+        # half of the matrix that lacks each one. Worst case an empty directory
+        # is created on a node whose package manager never uses it.
+        - name: etc-apt-conf-d
+          hostPath:
+            path: /etc/apt/apt.conf.d
+            type: DirectoryOrCreate
+        - name: etc-dnf
+          hostPath:
+            path: /etc/dnf
+            type: DirectoryOrCreate
+        - name: etc-systemd-timers-wants
+          hostPath:
+            path: /etc/systemd/system/timers.target.wants
+            type: DirectoryOrCreate
+        - name: usr-lib-systemd-timers-wants
+          hostPath:
+            path: /usr/lib/systemd/system/timers.target.wants
+            type: DirectoryOrCreate
+        - name: usr-lib-modules
+          hostPath:
+            path: /usr/lib/modules
+            type: DirectoryOrCreate
+        - name: firewall-conf-dir
+          hostPath:
+            path: /etc/hosting-platform/firewall
+            type: DirectoryOrCreate
+        # FileOrCreate: the kubelet creates an EMPTY file when the source is
+        # missing; the probe reads an empty file as "no posture on record".
+        - name: firewall-conf-legacy
+          hostPath:
+            path: /etc/hosting-platform/firewall.conf
+            type: FileOrCreate

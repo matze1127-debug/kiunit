@@ -1,0 +1,223 @@
+# Public listener for Stalwart 0.16 — split into two routes:
+#
+#   1. JMAP protocol endpoints (Stalwart enforces its own auth)
+#      - /jmap, /jmap/*       — JMAP API + Blob upload/download + EventSource
+#      - /.well-known/jmap    — JMAP discovery
+#      Bypasses `admin-auth-cookie` middleware so platform-api-minted
+#      master-user impersonation JWTs that Bulwark's server-side proxy
+#      forwards to Stalwart with (Basic <target>%<master>:<pw>) reach
+#      Stalwart's own auth. Without this split, browser-driven webmail
+#      flows fail with 401 at the Traefik gate before Stalwart sees the
+#      Authorization header.
+#
+#      Why exposing /jmap on a public route is safe: Stalwart
+#      authenticates EVERY request to /jmap via its own credential
+#      store. There is no Stalwart endpoint reachable under /jmap that
+#      skips authentication. The previous behaviour of forcing a
+#      separate `platform_session` cookie was therefore a
+#      defence-in-depth layer that legitimate JMAP clients (webmail,
+#      mobile, calendar) cannot satisfy without the platform cookie
+#      minting flow — turning a usability requirement into a hard fail.
+#
+#   2. WebAdmin SPA + admin REST API + everything else
+#      - /admin/*  — WebAdmin Single-Page App
+#      - /api/*    — Stalwart REST admin endpoints (account CRUD, etc.)
+#      - default   — anything not matched by route 1
+#      KEEPS the `admin-auth-gate-cookie` (or oauth2) component-supplied
+#      middleware. CI guard scripts/ci-admin-auth-check.sh still passes
+#      because the IngressRoute resource itself carries the admin-ui
+#      label + auth-gate annotation.
+#
+#   Every route runs CrowdSec first and — except route 0 — the WAF
+#   (`waf-body-limit` then `modsecurity-crs`), as the panels do. Route 0 is
+#   JMAP's blob upload, blob download and event stream: an attachment (up to
+#   Stalwart's 100 MB) is over the WAF's 12.5 MiB body cap, and the cap is a
+#   `buffering` middleware that holds a whole response before sending it, so
+#   the never-ending event stream would deliver nothing. Message bodies inside
+#   the JMAP API calls are excluded from inspection by rule (modsec-crs
+#   exclusion 9000118), not by route.
+#   This object is Flux-disowned: running clusters get the chain from
+#   platform-api (backend/src/shared/traefik-mail-waf.ts).
+#
+# URL: https://stalwart.${DOMAIN}/
+# Backend: stalwart-mgmt.mail.svc.cluster.local:8080
+#
+# TLS: cert-manager Certificate CR below provides the Secret; Traefik
+# references it via tls.secretName. The Certificate uses
+# letsencrypt-prod-http01 by default; overlays can patch it to a DNS-01 issuer.
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: stalwart-webadmin
+  namespace: mail
+  labels:
+    app: stalwart-mail
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: mail-server
+    insula.host/admin-ui: "true"
+  annotations:
+    insula.host/admin-auth-gate: cookie
+    # R16 seed-then-disown: this manifest seeds the fresh-install default
+    # (Host `stalwart.${DOMAIN}`); platform-api's
+    # reconcileStalwartWebadminIngress owns the live Host afterwards so a
+    # platform-apex rename follows here. Without this, Flux would revert the
+    # rename on its next git sync. Mirrors platform-webmail-ingress +
+    # the stalwart-jmap-cors Middleware below.
+    kustomize.toolkit.fluxcd.io/reconcile: disabled
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    # Route 0 — JMAP upload, download, event stream: CrowdSec, no WAF (see the
+    # header). The priority beats route 1's, which defaults to its rule's length.
+    - match: "Host(`stalwart.${DOMAIN}`) && (PathPrefix(`/jmap/upload`) || PathPrefix(`/jmap/download`) || PathPrefix(`/jmap/eventsource`))"
+      kind: Rule
+      priority: 1000
+      middlewares:
+        - name: crowdsec
+          namespace: traefik
+        - name: stalwart-jmap-cors
+          namespace: mail
+        - name: inflight-per-client
+          namespace: traefik
+        - name: compress
+          namespace: traefik
+      services:
+        - name: stalwart-mgmt
+          port: 8080
+    # Route 1 — JMAP protocol (no admin-auth-cookie gate).
+    # Stalwart owns auth here. PathPrefix matches are higher priority
+    # than the Host-only catch-all below, so /jmap requests land here.
+    - match: "Host(`stalwart.${DOMAIN}`) && (PathPrefix(`/jmap`) || Path(`/.well-known/jmap`))"
+      kind: Rule
+      middlewares:
+        - name: crowdsec
+          namespace: traefik
+        # Browser CORS for Bulwark webmail's client-side JMAP calls.
+        # Bulwark's SPA (served from webmail.${DOMAIN}) fetches
+        # ${stalwart}/.well-known/jmap → /jmap/session cross-origin after
+        # the impersonation handoff. Stalwart 0.16 emits CORS only on
+        # OPTIONS preflights by default (and `*`, which is not valid for
+        # the SPA's credentialed fetch), so the browser blocks the JMAP
+        # call → "Failed to restore account: CORS_ERROR" → webmail login
+        # silently falls back to the sign-in screen. This middleware sets
+        # a single specific-origin ACAO + Allow-Credentials on EVERY
+        # response (incl. the 307 redirect and POST /jmap/), at the
+        # ingress — so it works regardless of Stalwart's datastore state.
+        # That makes it durable: a Stalwart wipe/re-bootstrap (which loses
+        # the runtime `usePermissiveCors` setting) can no longer silently
+        # break webmail. See docs/features/BULWARK_WEBMAIL.md.
+        - name: stalwart-jmap-cors
+          namespace: mail
+        # After the CORS headers, so a refusal reaches the SPA as a refusal.
+        - name: waf-body-limit
+          namespace: traefik
+        - name: modsecurity-crs
+          namespace: traefik
+        # Per-client concurrency cap, directly before compress like on every
+        # compressing route — and after the CORS headers, so a 429 still
+        # carries ACAO instead of reaching the SPA as a CORS error.
+        - name: inflight-per-client
+          namespace: traefik
+        - name: compress
+          namespace: traefik
+      services:
+        - name: stalwart-mgmt
+          port: 8080
+    # Route 2 — WebAdmin SPA + admin REST API + catch-all (cookie gate).
+    - match: "Host(`stalwart.${DOMAIN}`)"
+      kind: Rule
+      middlewares:
+        - name: crowdsec
+          namespace: traefik
+        - name: admin-auth-cookie
+          namespace: traefik
+        - name: waf-body-limit
+          namespace: traefik
+        - name: modsecurity-crs
+          namespace: traefik
+        - name: inflight-per-client
+          namespace: traefik
+        - name: compress
+          namespace: traefik
+      services:
+        - name: stalwart-mgmt
+          port: 8080
+  tls:
+    secretName: stalwart-webadmin-tls
+---
+# Traefik CORS middleware for Bulwark webmail's cross-origin JMAP calls
+# (attached to Route 1 above). `customResponseHeaders` SETS (adds when
+# absent, overwrites when present) the header on EVERY response Traefik
+# forwards — including Stalwart's 307 `/.well-known/jmap` → `/jmap/session`
+# redirect and POST `/jmap/` — so CORS is supplied at the ingress and does
+# NOT depend on Stalwart's runtime `usePermissiveCors` setting (which is
+# lost on a datastore wipe). A single specific-origin ACAO + Allow-Credentials
+# is credentials-safe (the SPA's fetch); the wildcard `*` Stalwart emits is
+# not. Verified end-to-end on staging.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: stalwart-jmap-cors
+  namespace: mail
+  labels:
+    app: stalwart-mail
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: mail-server
+  annotations:
+    # platform-api's webmail-router reconciler owns the
+    # Access-Control-Allow-Origin value, keeping it in lockstep with the
+    # platform-webmail-ingress Host (both derived from
+    # default_webmail_url). `reconcile: disabled` tells Flux to skip this
+    # resource after creation so the reconciled origin isn't reverted on
+    # the next git sync — mirrors platform-webmail-ingress. The value
+    # below is the fresh-install default (= webmail.<apex>); the
+    # reconciler updates it if the operator renames the webmail host.
+    kustomize.toolkit.fluxcd.io/reconcile: disabled
+spec:
+  headers:
+    customResponseHeaders:
+      Access-Control-Allow-Origin: "https://webmail.${DOMAIN}"
+      Access-Control-Allow-Credentials: "true"
+      Access-Control-Allow-Methods: "GET, POST, PATCH, PUT, DELETE, HEAD, OPTIONS"
+      Access-Control-Allow-Headers: "Authorization, Content-Type, Accept, X-Requested-With"
+      # Cache the preflight 10 min so the hot JMAP path doesn't re-OPTIONS
+      # on every request (matches the dev stalwart-rewriter).
+      Access-Control-Max-Age: "600"
+      Vary: "Origin"
+---
+# cert-manager Certificate for the Stalwart web-admin TLS endpoint.
+# Overlays can patch issuerRef to use a DNS-01 ClusterIssuer if preferred.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: stalwart-webadmin
+  namespace: mail
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: mail-server
+  annotations:
+    # R16 seed-then-disown (see the IngressRoute above): platform-api owns the
+    # live dnsNames so a platform-apex rename re-issues this cert for
+    # stalwart.<newApex>. Flux seeds stalwart.${DOMAIN} then steps back.
+    kustomize.toolkit.fluxcd.io/reconcile: disabled
+spec:
+  secretName: stalwart-webadmin-tls
+  duration: 2160h
+  # A third of the ISSUED lifetime, whatever the CA chose (backend certificates/renewal-policy.ts).
+  renewBeforePercentage: 33
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+  dnsNames:
+    - stalwart.${DOMAIN}
+  issuerRef:
+    name: "${CLUSTER_ISSUER_NAME}"
+    kind: ClusterIssuer
+    group: cert-manager.io

@@ -1,0 +1,164 @@
+# ── Security headers (2026-07-28 security review) ────────────────────────────
+# HSTS is emitted only when the request actually arrived over https, so a
+# plain-HTTP deployment (local dev behind NPM, a bring-up before certs land)
+# is never pinned. `map` is valid here because conf.d/*.conf is included
+# inside nginx's http{} block. NGINX_HSTS_MAX_AGE is substituted by
+# frontend/docker-entrypoint.sh (default 31536000; set 0 to disable, which
+# also clears an existing pin).
+#
+# The header list itself lives in /etc/nginx/security-headers.conf and is
+# included at server level AND in every location that sets its own
+# add_header — nginx replaces, rather than merges, inherited headers.
+map $http_x_forwarded_proto $insula_hsts {
+    default "";
+    https   "max-age=${NGINX_HSTS_MAX_AGE}";
+}
+
+# The scheme the browser used: the proxy's X-Forwarded-Proto, else this hop's.
+map $http_x_forwarded_proto $insula_request_proto {
+    default $http_x_forwarded_proto;
+    ""      $scheme;
+}
+# Added to the SPA policy's connect-src and frame-src (frontend/spa-csp.conf)
+# when the panel is served over plain HTTP, where its API, WebSocket and
+# embedded admin UIs are plain HTTP too. Empty over https.
+map $insula_request_proto $insula_csp_plain_http {
+    default "";
+    http    " http: ws:";
+}
+
+server {
+    listen 80;
+    server_name _;
+
+    # Credentials in URLs are taken out of the log (frontend/access-log.conf).
+    access_log /var/log/nginx/access.log insula_redacted;
+    # The error log's format is fixed and repeats the raw request line and
+    # Referer; keep missing-file lines (the commonest) out of it.
+    log_not_found off;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Security headers. Before 2026-07-28 this panel served NONE.
+    include /etc/nginx/security-headers.conf;
+
+
+
+    # Re-resolve upstream on each request so a recreated backend container
+    # (docker-compose rebuild, k8s pod reschedule) doesn't leave us pointing
+    # at a dead IP. Pairs with the $backend_upstream variable below.
+    resolver ${NGINX_RESOLVER} valid=10s ipv6=off;
+    set $backend_upstream http://${BACKEND_HOST}:${BACKEND_PORT};
+
+    # See admin-panel nginx.conf.template for the full rationale. In
+    # short: without this, $remote_addr (and thus the X-Real-IP we
+    # forward to platform-api) is the immediate Traefik pod peer, not
+    # the real client IP — breaking any src-IP-aware backend logic.
+    set_real_ip_from 10.0.0.0/8;
+    set_real_ip_from 172.16.0.0/12;
+    set_real_ip_from 192.168.0.0/16;
+    set_real_ip_from fd00::/8;
+    # See admin-panel nginx.conf.template for the rationale.
+    include /etc/nginx/conf.d/trusted-proxies.d/*.conf;
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
+
+    location /health {
+        access_log off;
+        return 200 "OK\n";
+        add_header Content-Type text/plain;
+        # Re-include: this location sets its own add_header, which makes
+        # nginx DISCARD the server-level set.
+        include /etc/nginx/security-headers.conf;
+    }
+
+    # M6: /api/v1/internal/* is for in-cluster callers only (they reach
+    # platform-api via its ClusterIP Service directly, not this nginx).
+    # Refuse the whole prefix at the edge. `^~` wins over the /api/ proxy.
+    location ^~ /api/v1/internal/ {
+        return 404;
+    }
+
+    # Reverse-proxy API requests to the backend.
+    # ^~ is LOAD-BEARING: without it, the SPA asset-cache regex location
+    # (~* \.(js|css|...)$) outranks this prefix match, so any API path
+    # ending in an asset extension — e.g. the app-preview proxy's
+    # /api/v1/preview/<token>/styles.css — was served (404) from the
+    # panel docroot instead of being proxied. Previewed sites rendered
+    # with no CSS/JS (caught live 2026-08-25).
+    location ^~ /api/ {
+        proxy_pass $backend_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Strip Accept-Encoding so platform-api sends plain JSON; nginx
+        # re-compresses on the way out. See admin-panel nginx.conf.template
+        # for the full incident note (double-gzip → content-length:0).
+        proxy_set_header Accept-Encoding "";
+        # WebSocket support (log streaming, terminal)
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        # Uploads bounded by tenant PVC quota, not nginx.
+        client_max_body_size 0;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_request_buffering off;
+    }
+
+    # Email autodiscover endpoints
+    location /.well-known/autoconfig/ {
+        proxy_pass $backend_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ~ ^/[Aa]utodiscover/ {
+        proxy_pass $backend_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # OAuth discovery for the tenant panel's AI agents (MCP): RFC 9728
+    # protected-resource metadata and RFC 8414 authorization-server metadata,
+    # served by platform-api (modules/mcp/oauth.ts) for THIS host — the API
+    # tells the panels apart by Host, so it must reach the backend unchanged.
+    location ^~ /.well-known/oauth-protected-resource {
+        proxy_pass $backend_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+    location = /.well-known/oauth-authorization-server {
+        proxy_pass $backend_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location /.well-known/mta-sts.txt {
+        proxy_pass $backend_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # SPA: all other routes fall back to index.html
+    location / {
+        try_files $uri $uri/ /index.html;
+        # The SPA document: its own script policy (frontend/spa-csp.conf).
+        # Re-include: this location adds a header, which makes nginx DISCARD
+        # the server-level set.
+        include /etc/nginx/security-headers.conf;
+        include /etc/nginx/spa-csp.conf;
+    }
+
+    location ~* \.(js|css|png|jpg|jpeg|gif|svg|ico|woff|woff2)$ {
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+        # Re-include: this location sets its own add_header, which makes
+        # nginx DISCARD the server-level set.
+        include /etc/nginx/security-headers.conf;
+    }
+
+    gzip on;
+    gzip_types text/plain text/css application/json application/javascript text/xml;
+}

@@ -1,0 +1,190 @@
+/**
+ * Shared `cscli` exec helper — used by the CrowdSec decisions
+ * (crowdsec.ts) AND allowlist (crowdsec-allowlists.ts) modules.
+ *
+ * Race-safe WebSocket close: timer + Promise can resolve in either
+ * order, so we use a shared `done` flag and a holder pattern that
+ * closes the connection in the .then() if the timer already fired.
+ */
+
+import * as k8s from '@kubernetes/client-node';
+import { PassThrough } from 'node:stream';
+import { Buffer } from 'node:buffer';
+
+const CROWDSEC_NAMESPACE = 'crowdsec';
+const CROWDSEC_CONTAINER = 'crowdsec';
+const CSCLI_EXEC_TIMEOUT_MS = 15_000;
+
+/**
+ * Where a cscli target lives. The LAPI and the log-processing AGENT are
+ * different pods in different namespaces with different container names, and
+ * they answer different questions: the LAPI owns decisions, the agent owns
+ * scenarios and parsing metrics. Asking the LAPI for scenarios returns the six
+ * ssh-* items it happens to carry with DISABLE_AGENT=true — a plausible,
+ * completely wrong answer, which is why this is a parameter and not a default.
+ */
+export interface CscliTarget {
+  readonly namespace: string;
+  readonly container: string;
+  readonly labelSelector: string;
+}
+
+export const LAPI_TARGET: CscliTarget = {
+  namespace: CROWDSEC_NAMESPACE,
+  container: CROWDSEC_CONTAINER,
+  labelSelector: 'app.kubernetes.io/name=crowdsec',
+};
+
+export const AGENT_TARGET: CscliTarget = {
+  namespace: 'platform-system',
+  container: 'crowdsec-agent',
+  labelSelector: 'app.kubernetes.io/name=crowdsec-agent',
+};
+
+export async function findCrowdsecPodName(
+  kc: k8s.KubeConfig,
+  target: CscliTarget = LAPI_TARGET,
+): Promise<string> {
+  const core = kc.makeApiClient(k8s.CoreV1Api);
+  const pods = await (core as unknown as {
+    listNamespacedPod: (args: { namespace: string; labelSelector: string }) => Promise<{
+      items: { metadata?: { name?: string }; status?: { phase?: string } }[];
+    }>;
+  }).listNamespacedPod({
+    namespace: target.namespace,
+    labelSelector: target.labelSelector,
+  });
+  const running = (pods.items ?? []).find((p) => p.status?.phase === 'Running' && p.metadata?.name);
+  if (!running?.metadata?.name) {
+    throw new Error(`No Running pod found for ${target.labelSelector} in ${target.namespace}`);
+  }
+  return running.metadata.name;
+}
+
+export async function cscliExec(
+  kc: k8s.KubeConfig,
+  podName: string,
+  args: string[],
+  target: CscliTarget = LAPI_TARGET,
+): Promise<{ stdout: string; stderr: string }> {
+  const exec = new k8s.Exec(kc);
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const stdoutChunks: Buffer[] = [];
+  const stderrChunks: Buffer[] = [];
+
+  stdout.on('data', (c: Buffer) => stdoutChunks.push(c));
+  stderr.on('data', (c: Buffer) => stderrChunks.push(c));
+
+  let done = false;
+  let timer: NodeJS.Timeout | null = null;
+  const wsHolder: { conn: { close?: () => void } | null } = { conn: null };
+  let deferredResolve!: (v: { stdout: string; stderr: string }) => void;
+  let deferredReject!: (e: Error) => void;
+  const result = new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+    deferredResolve = resolve;
+    deferredReject = reject;
+  });
+
+  const finish = (err: Error | null, value?: { stdout: string; stderr: string }) => {
+    if (done) return;
+    done = true;
+    if (timer) { clearTimeout(timer); timer = null; }
+    try { wsHolder.conn?.close?.(); } catch { /* swallow */ }
+    if (err) deferredReject(err); else deferredResolve(value as { stdout: string; stderr: string });
+  };
+
+  timer = setTimeout(() => {
+    finish(new Error(`cscli exec timed out after ${CSCLI_EXEC_TIMEOUT_MS}ms`));
+  }, CSCLI_EXEC_TIMEOUT_MS);
+
+  exec.exec(
+    target.namespace,
+    podName,
+    target.container,
+    ['cscli', ...args],
+    stdout,
+    stderr,
+    null,
+    false,
+    (status) => {
+      const so = Buffer.concat(stdoutChunks).toString('utf-8');
+      const se = Buffer.concat(stderrChunks).toString('utf-8');
+      if (status.status === 'Success') {
+        finish(null, { stdout: so, stderr: se });
+      } else {
+        finish(new Error(`cscli ${args.join(' ')} failed: ${status.message ?? status.status} stderr=${se}`));
+      }
+    },
+  ).then((conn) => {
+    const handle = conn as unknown as { close?: () => void };
+    if (done) {
+      try { handle.close?.(); } catch { /* swallow */ }
+      return;
+    }
+    wsHolder.conn = handle;
+  }).catch((err) => {
+    finish(err instanceof Error ? err : new Error(String(err)));
+  });
+
+  return result;
+}
+
+/**
+ * Strip ANSI / C0 control-escape noise from cscli stdout and JSON.parse it.
+ *
+ * cscli prepends terminal cursor-control escape sequences to STDOUT even
+ * with `-o json` and NO TTY attached (`tty: false`). Observed live (hexdump
+ * of real stdout): `\x1b[?25l\x1b[?25h{...}` — i.e. ESC[?25l (hide cursor)
+ * + ESC[?25h (show cursor) BEFORE the opening `{`. Feeding that raw into
+ * `JSON.parse` throws a SyntaxError, which the route handlers turn into a
+ * 500. This helper sanitises first:
+ *
+ *   1. Remove ANSI/CSI escape sequences: ESC `[` <params> <final-byte>
+ *      (covers `\x1b[?25l`, `\x1b[?25h`, SGR colour codes, etc.).
+ *   2. Remove any remaining C0 control chars except whitespace
+ *      (tab/newline/carriage-return are kept so pretty-printed JSON parses).
+ *   3. Extract the JSON payload from the first `{`/`[` to the matching last
+ *      `}`/`]` — robust against trailing banner/warning noise on stdout.
+ *   4. JSON.parse the cleaned slice.
+ *
+ * On failure it throws an Error whose message includes the first ~120 chars
+ * of the RAW stdout with escapes made visible via JSON.stringify, so future
+ * format drifts are diagnosable from logs. Callers MUST NOT leak this raw
+ * preview to API responses (it may contain operator data).
+ */
+export function parseCscliJson<T>(stdout: string): T {
+  const raw = stdout ?? '';
+  // 1. Strip ANSI/CSI escape sequences (ESC [ ... <letter>). The \x1b et al.
+  //    are control chars by design — that is exactly the noise cscli emits.
+  const noAnsi = raw.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
+  // 2. Strip remaining C0 control chars except tab/newline/carriage-return.
+  const cleaned = noAnsi.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '');
+
+  // 3. Extract the JSON payload: from the first structural opener to the
+  //    matching last structural closer. cscli emits either an object or an
+  //    array; pick whichever opener appears first.
+  const firstBrace = cleaned.indexOf('{');
+  const firstBracket = cleaned.indexOf('[');
+  let candidate = cleaned.trim();
+  const hasObj = firstBrace !== -1;
+  const hasArr = firstBracket !== -1;
+  if (hasObj || hasArr) {
+    const startsWithObj = hasObj && (!hasArr || firstBrace < firstBracket);
+    if (startsWithObj) {
+      const end = cleaned.lastIndexOf('}');
+      if (end > firstBrace) candidate = cleaned.slice(firstBrace, end + 1);
+    } else {
+      const end = cleaned.lastIndexOf(']');
+      if (end > firstBracket) candidate = cleaned.slice(firstBracket, end + 1);
+    }
+  }
+
+  try {
+    return JSON.parse(candidate) as T;
+  } catch (err) {
+    const preview = JSON.stringify(raw.slice(0, 120));
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new Error(`parseCscliJson: unparseable cscli output (${reason}); raw[0..120]=${preview}`);
+  }
+}

@@ -1,0 +1,10 @@
+// Re-export from shared api-contracts (single source of truth)
+export {
+  createDeploymentSchema,
+  updateDeploymentSchema,
+  updateDeploymentResourcesSchema,
+  type CreateDeploymentInput,
+  type UpdateDeploymentInput,
+  type UpdateDeploymentResourcesInput,
+  type DeploymentResponse,
+} from '@insula/api-contracts';

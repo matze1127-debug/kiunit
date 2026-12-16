@@ -1,0 +1,657 @@
+# Bulwark webmail — JMAP-native client for Stalwart Mail Server.
+#
+# Master-user impersonation is handled by Bulwark's native
+# /api/auth/impersonate route (upstream issue #296, shipped in v1.6.7
+# stable). Our previous impersonator sidecar
+# (k8s/base/bulwark-impersonator/) is retired.
+#
+# The Deployment ships as part of the platform base but is NOT included
+# by k8s/base/kustomization.yaml — overlays opt-in.
+#
+# Image is pinned by digest. Source: ghcr.io/bulwarkmail/webmail (the
+# stable release channel). Bump procedure documented in ADR-039.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bulwark
+  namespace: mail
+  labels:
+    app: bulwark
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: webmail
+  annotations:
+    # Roll on bulwark-secrets OR mail-secrets change.
+    #   bulwark-secrets carries Bulwark-specific credentials:
+    #     - ADMIN_PASSWORD              admin dashboard login
+    #     - SESSION_SECRET              encrypts session cookies
+    #     - BULWARK_JWT_AUTH_SECRET     verifies platform-api's impersonation JWTs
+    #   mail-secrets carries Stalwart master credentials shared with
+    #   Roundcube + tenant-bundle Jobs:
+    #     - STALWART_MASTER_USER
+    #     - STALWART_MASTER_PASSWORD
+    #   When rotateWebmailMasterPassword updates mail-secrets, Reloader
+    # rolls Bulwark automatically (: replaced the
+    #   bulwark-secrets mirror that drifted on every rotation).
+    secret.reloader.stakater.com/reload: "bulwark-secrets,mail-secrets"
+    # Flux SSA: Merge so platform-api's webmail-router reconciler can
+    # patch container env (e.g. on engine flip) without Flux reverting.
+    kustomize.toolkit.fluxcd.io/ssa: Merge
+spec:
+  # Single replica, pinned to mailActiveNode by platform-api's
+  # mail-stack-placement reconciler (see migration.ts:applyDeploymentAffinity).
+  # The PVC is RWO so > 1 replica is structurally impossible — the
+  # second pod would hang in Init forever waiting on PVC attach.
+  #
+  # Co-location rationale: Bulwark talks to Stalwart via JMAP; pinning
+  # both to the same node minimises latency, and a shared failover
+  # primitive (both Deployments move together on dr-watcher trigger)
+  # keeps the mail stack as one atomic unit.
+  #
+  # Historical: prior config used topologySpread + replicas owned by
+  # platform-storage-policy. Removed when the bulwark stuck-
+  # in-Init bug was traced to that exact pattern (RWO PVC + replicas=2
+  # + topologySpread = always-pending second pod).
+  #
+  # `replicas` is now OMITTED (was hardcoded `1`) so the
+  # webmail-router reconciler can scale this engine to 0 when it is the
+  # INACTIVE engine (it stamps insula.host/webmail-engine-disabled=true and
+  # patches /scale to 0) WITHOUT Flux reverting it on the next apply. A
+  # hardcoded replicas made Flux own the field, so a deselected Bulwark
+  # stayed at 1 forever and BOTH webmail engines ran. The RWO-PVC scale-to-2
+  # hazard cannot recur: bulwark is NOT in platform-storage-policy's managed
+  # list, and reconcileEngineDeployments only ever sets 0 (inactive) or 1
+  # (active, ACTIVE_ENGINE_MIN_REPLICAS) — never HA. Mirrors roundcube, which
+  # already omits replicas for the same reconciler-ownership reason.
+  strategy:
+    # Single-replica + Recreate. RollingUpdate with maxSurge=1 cannot
+    # work — the surge pod would attempt to attach the same RWO PVC
+    # while the old pod still holds it. Recreate ensures clean handoff.
+    type: Recreate
+  selector:
+    matchLabels:
+      app: bulwark
+  template:
+    metadata:
+      labels:
+        app: bulwark
+        app.kubernetes.io/part-of: hosting-platform
+        app.kubernetes.io/component: webmail
+    spec:
+      # nodeSelector is applied dynamically by platform-api's
+      # applyDeploymentAffinity (see migration.ts) — same pattern as
+      # the Stalwart Deployment. Bulwark follows the mailActiveNode
+      # so a failover of one is a failover of both.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        # fsGroup is critical — Bulwark writes to four subdirectories
+        # under /app/data (admin/, settings/, telemetry/, version-check/).
+        # A single PVC mount with fsGroup=1000 makes the entire tree
+        # writable by the non-root container UID.
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      # webmail feature-visibility CSS injection. Bulwark's
+      # SPA <head> is React-rendered and there's no env-driven custom-
+      # CSS hook in the v1.6.x image, so we append our overrides to the
+      # bundled Tailwind CSS files that the SPA already loads. This
+      # initContainer:
+      #   1. Copies the pristine /app/.next/static/css/*.css from the
+      #      image's read-only layer to an emptyDir.
+      #   2. Appends the content of
+      #      /feature-overrides/bulwark-overrides.css (mounted from the
+      #      platform-managed ConfigMap) to every .css file in the dir.
+      #   3. The main container mounts the same emptyDir at
+      #      /app/.next/static/css, shadowing the image's pristine dir.
+      #
+      # When platform-api flips one of the feature flags, the reconciler
+      # rewrites the ConfigMap content + stamps a
+      # `insula.host/feature-css-hash` annotation on this
+      # Deployment's pod template, which triggers a rolling restart that
+      # re-runs this initContainer with the new ConfigMap content.
+      initContainers:
+        # A4: restore-state with FAST PATH from standby
+        # DaemonSet + restic fallback.
+        # Bulwark's /app/data subPath is empty on a fresh PVC
+        # (failover landed on a new node, local-path provisioner
+        # created a fresh dir). Cascade:
+        #   1. FAST PATH from /standby-data/bulwark/ (sub-second copy).
+        #   2. Restic restore from the same stalwart-snapshot-restic-repo
+        #      Secret as Stalwart (slower but offsite-durable).
+        #   3. Fresh-start (admin password reset; writes a
+        #      `.fresh-started-at` sentinel that platform-api detects +
+        #      surfaces to the operator).
+        #
+        # Image is tenant-backup-tools (has restic + GNU date) instead
+        # of alpine — needed for the restic fallback. Init runs once
+        # + exits so image size is irrelevant.
+        - name: restore-state
+          image: ghcr.io/insulahq/insula/tenant-backup-tools:latest # {"$imagepolicy": "flux-system:tenant-backup-tools"}
+          imagePullPolicy: Always
+          envFrom:
+            - secretRef:
+                name: stalwart-snapshot-restic-repo
+                optional: true
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              SENTINEL=/app/data/admin/admin.json
+              if [ -f "$$SENTINEL" ]; then
+                echo "restore-state: admin.json exists — skipping restore"
+                exit 0
+              fi
+              # Which source to restore from is standby-restore-pick.sh's (in
+              # this image, shared with Stalwart's restore-state so both halves
+              # of the mail stack agree): the FRESHER of the standby copy and
+              # the newest restic snapshot wins. A standby copy counts only
+              # with its completeness marker and admin.json. A copy older than
+              # FAST_PATH_MAX_AGE_SECONDS (default 1800s) is still used when
+              # nothing fresher exists — it beats a fresh start (admin password
+              # reset) — and the log says how old it is. The standby copy lives
+              # in generations swapped atomically by the replicate DaemonSet.
+              # The shared standby read lock is taken BEFORE the pick resolves
+              # a generation and held until this script exits, so the DaemonSet
+              # cannot prune it between being chosen and being copied.
+              #
+              # $$ ESCAPING: Bulwark's manifest goes through Flux
+              # postBuild substituteFrom, which in Flux 2.9 runs envsubst
+              # in STRICT mode. A plain dollar-brace reference gets
+              # substituted away and, if unknown, hard-fails the build.
+              # Double-$$ tells Flux to emit a literal dollar; the shell
+              # sees the reference at runtime.
+              if [ -e /standby-data/.lock ]; then
+                exec 9</standby-data/.lock
+                flock -s -w 300 9 || echo "restore-state: could not take the standby read lock in 300s — continuing"
+              fi
+              PICK=$$(standby-restore-pick.sh bulwark admin/admin.json || echo none)
+              # copy_into_pvc <srcdir> — copy a restored tree into the PVC.
+              #
+              # NOT `cp -a "$$src/." /app/data/`. That form makes cp try to
+              # preserve timestamps on the DESTINATION DIRECTORY ITSELF, which
+              # is root-owned while this init container runs as UID 1000
+              # (pod-level runAsNonRoot: true). cp copies every real file
+              # correctly and THEN exits non-zero:
+              #
+              #   cp: preserving times for '/app/data/.': Operation not permitted
+              #
+              # The old code read that exit code as failure and declared a
+              # fresh start — so EVERY successful Bulwark restore wrote a
+              # `.fresh-started-at` sentinel claiming the data was lost. A real
+              # restore recovered 312 files and admin.json and
+              # still reported `reason=restic-copy-failed`. Stalwart never hit
+              # this because its pod runs as root.
+              #
+              # Copying the CHILDREN leaves the destination's own attributes
+              # alone. lost+found is skipped for the same reason the standby
+              # rsync excludes it: it is a root-owned ext4 artefact, never data.
+              copy_into_pvc() {
+                _src="$$1"; _rc=0
+                for _entry in "$$_src"/* "$$_src"/.[!.]*; do
+                  [ -e "$$_entry" ] || continue
+                  case "$$(basename "$$_entry")" in lost+found) continue ;; esac
+                  cp -a "$$_entry" /app/data/ || _rc=1
+                done
+                return $$_rc
+              }
+              # standby_fallback — when the pick chose restic over a complete
+              # standby copy (the snapshot was newer) and restic then fails,
+              # that copy beats a fresh start.
+              standby_fallback() {
+                [ "$$PICK" = restic ] || return 1
+                _fb=$$(RESTIC_REPOSITORY= standby-restore-pick.sh bulwark admin/admin.json 2>/dev/null || true)
+                case "$$_fb" in "standby "*) _fb="$${_fb#standby }" ;; *) return 1 ;; esac
+                echo "restore-state: the backup restore failed — falling back to the standby copy at $$_fb (older than the snapshot, but complete)"
+                # The standby read lock taken before the pick is still held.
+                # Drop whatever a failed restic copy left behind (lost+found
+                # is root's and stays).
+                find /app/data -mindepth 1 -delete 2>/dev/null || true
+                copy_into_pvc "$$_fb"
+              }
+              case "$$PICK" in
+                "standby "*)
+                  STANDBY_SRC="$${PICK#standby }"
+                  echo "restore-state: FAST PATH — restoring the standby copy at $$STANDBY_SRC"
+                  # Copy preserving ownership so Bulwark's UID 1000 can
+                  # read its own files (standby-replicate.sh ran the
+                  # earlier copy with -a preserving original UIDs).
+                  if copy_into_pvc "$$STANDBY_SRC"; then
+                    echo "restore-state: standby-data copy complete ($$(find /app/data -type f -not -path '*/lost+found/*' | wc -l) files)"
+                    exit 0
+                  fi
+                  echo "restore-state: standby-data copy failed — falling through to restic"
+                  ;;
+                restic)
+                  echo "restore-state: the backup is the fresher source — restoring from it"
+                  ;;
+              esac
+              # FAST PATH unavailable or copy-failed — try restic
+              # restore from the offsite repo. Same path-detection
+              # logic as Stalwart's restore-state (post-A2.5 snapshots
+              # contain /var/lib/mail-stack/bulwark/).
+              if [ -z "$$RESTIC_REPOSITORY" ]; then
+                echo "RESTORE-STATE-WARNING: no standby + no RESTIC_REPOSITORY — Bulwark will FRESH-START (admin password reset). Operator action required."
+                mkdir -p /app/data/admin
+                echo "$$(date -Iseconds) reason=no-standby-no-restic" > /app/data/.fresh-started-at
+                exit 0
+              fi
+              echo "restore-state: standby unavailable — attempting restic restore"
+              mkdir -p /restore-tmp
+              # The SELinux label is not restored: it belongs to the node a file
+              # is written on, and restic fails on a node of the other kind otherwise.
+              if ! restic restore latest --target /restore-tmp --exclude-xattr security.selinux 2>&1; then
+                standby_fallback && exit 0
+                echo "RESTORE-STATE-WARNING: restic restore failed — Bulwark will FRESH-START. Restic repo may be unreachable; check network + Secret."
+                mkdir -p /app/data/admin
+                echo "$$(date -Iseconds) reason=restic-restore-failed" > /app/data/.fresh-started-at
+                exit 0
+              fi
+              RESTORED_BULWARK=/restore-tmp/var/lib/mail-stack/bulwark
+              if [ ! -d "$$RESTORED_BULWARK" ]; then
+                standby_fallback && exit 0
+                echo "RESTORE-STATE-WARNING: restic snapshot has no bulwark/ subdir (pre-A2.5 layout?) — Bulwark will FRESH-START"
+                mkdir -p /app/data/admin
+                echo "$$(date -Iseconds) reason=restic-no-bulwark-subdir" > /app/data/.fresh-started-at
+                exit 0
+              fi
+              if ! copy_into_pvc "$$RESTORED_BULWARK"; then
+                standby_fallback && exit 0
+                echo "RESTORE-STATE-WARNING: restic→PVC copy failed — Bulwark will FRESH-START"
+                mkdir -p /app/data/admin
+                echo "$$(date -Iseconds) reason=restic-copy-failed" > /app/data/.fresh-started-at
+                exit 0
+              fi
+              echo "restore-state: restic restore complete ($$(find /app/data -type f -not -path '*/lost+found/*' | wc -l) files)"
+              exit 0
+          securityContext:
+            # No runAsUser override — the Pod-level securityContext
+            # (runAsNonRoot:true, runAsUser:1000) applies. Source
+            # files in /standby-data/bulwark/ are already owned by
+            # UID 1000 (restic restore preserved ownership; Bulwark
+            # writes everything as 1000). cp -a from UID 1000 to a
+            # 1000-owned dir produces 1000-owned files — no root
+            # needed for ownership.
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+              subPath: bulwark
+            - name: standby-data
+              mountPath: /standby-data
+              readOnly: true
+            # Scratch dir for restic restore. emptyDir because the
+            # init container has readOnlyRootFilesystem:true.
+            - name: restore-tmp
+              mountPath: /restore-tmp
+        - name: feature-css-injector
+          # Same digest as the `bulwark` container below — see the note there
+          # for the version and how to re-resolve it. Both must move together.
+          image: ghcr.io/bulwarkmail/webmail@sha256:707097284fdb66163c6fc4a6349fb0b82029054097063eb257b017eee2832e83
+          imagePullPolicy: IfNotPresent
+          # busybox-style sh is available in the Bulwark image (Alpine
+          # base). The script is intentionally tiny + has no error
+          # tolerance for the original-CSS copy (if that fails the Pod
+          # would serve a broken UI — fail-fast). The append step is
+          # tolerant of an empty override file (cat /dev/null → no-op).
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              echo "[feature-css-injector] copying pristine CSS to overlay…"
+              cp /app/.next/static/css/*.css /css-overlay/
+              if [ -f /feature-overrides/bulwark-overrides.css ]; then
+                echo "[feature-css-injector] appending bulwark-overrides.css to each CSS file"
+                # Bulwark concatenates all .css under that dir into the
+                # request response; appending to every file makes the
+                # override unconditional regardless of which chunk a
+                # given page loads.
+                for f in /css-overlay/*.css; do
+                  echo "" >> "$f"
+                  cat /feature-overrides/bulwark-overrides.css >> "$f"
+                done
+                echo "[feature-css-injector] override applied ($(wc -c < /feature-overrides/bulwark-overrides.css) bytes)"
+              else
+                echo "[feature-css-injector] no overrides ConfigMap mount — Pod will serve upstream UI"
+              fi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: css-overlay
+              mountPath: /css-overlay
+            - name: feature-overrides
+              mountPath: /feature-overrides
+              readOnly: true
+      containers:
+        - name: bulwark
+          # Bulwark 1.22.2 stable. Bump per ADR-039; the digest is
+          # also recorded in security/components.yaml (component `bulwark`),
+          # which ci-component-watch-check.sh asserts against this file.
+          #
+          # The tag is NOT in the reference, so record it here — resolving a
+          # digest back to a version means a registry query, which is exactly
+          # the step someone skips. (No URL in this comment on purpose:
+          # ci-image-org-check.sh scans k8s/ for image orgs and reads a registry
+          # URL in a comment as a rogue image reference.)
+          #
+          # 1.9.2 carries the fix for GHSA-24w9-8r42-8jwm: a DNS-rebinding SSRF
+          # in the UNAUTHENTICATED /api/fetch-ical endpoint (the public-host
+          # check ran before fetch() opened its socket, so a hostname could
+          # rebind to loopback/RFC-1918/metadata in between and return up to
+          # 10MB of the internal response). Do not roll back past it.
+          #
+          # 1.10.0-1.12.0 close a further run of advisories, two of them
+          # critical (identity cookies minted without checking credentials;
+          # same-site cross-origin writes to the JMAP passthrough). Since
+          # 1.11.1 /api/auth/impersonate no longer seals the master password
+          # into the session cookie: it creates an app password on the target
+          # mailbox ("Support session <jti>", 8 h `expiresAt`, revoked on
+          # sign-out) and hands the browser only that. The tenant's login
+          # password list labels these as webmail sessions
+          # (login-passwords/service.ts). Do not roll back past 1.11.2 (1.11.1
+          # itself does not start).
+          #
+          # Digest provenance: `gh attestation verify oci://…@<digest> --owner
+          # bulwarkmail` — SLSA v1, built by the upstream release workflow
+          # from tag 1.22.2.
+          #
+          # 1.16.0 stops an HTML attachment preview from running the sender's
+          # script in the webmail origin, and makes delete/move act on the
+          # clicked message when two accounts hold the same id
+          # (GHSA-8x23-qw3w-mhrx). 1.17.0 runs on Node 24.22.1, which fixes a
+          # Brotli out-of-bounds write a signed-in user could reach through the
+          # server's calendar, WebDAV and plugin fetches. Do not roll back past
+          # 1.17.0.
+          #
+          # 1.17.2 sanitizes the quoted original and signature of a re-opened
+          # draft, which could run another client's markup in the webmail
+          # (GHSA-g35q-3gpc-x2rr). 1.18.0 closes a security review: a stale
+          # stored credential is no longer retried in a loop that got the
+          # webmail's address banned by Stalwart for every user
+          # (GHSA-g6c7-r7wq-xrm2), more mixed-account actions name their account
+          # (GHSA-8x23-qw3w-mhrx), plugin approval refuses uploads while plugins
+          # are off (GHSA-qc44-275p-gqw9). Taken inside the 7-day soak for those
+          # fixes. It also runs on Stalwart 1.0 as well as 0.16, and signs admin
+          # sessions out once. Do not roll back past 1.18.0.
+          #
+          # 1.19.1 shows a sender's BIMI logo: /api/bimi reads the sender's DNS
+          # and fetches the logo and mark certificate through the same
+          # private-address guard as /api/favicon, and refuses while
+          # third-party traffic is turned off.
+          #
+          # 1.20.0 adds opt-in offline mail (kept encrypted in the browser,
+          # deleted on every sign-out), mail import/export, admin phishing
+          # reports and device policies. It talks to no outside host 1.19.1 did
+          # not, keeps /api/health, the impersonation route and the "Support
+          # session <jti>" app-password name, and stops a trusted sender from
+          # loading remote content the organisation blocks. Rolling back below
+          # 1.20.0 needs logos uploaded in its admin console uploaded again.
+          #
+          # 1.21.0 moves offline mail to an encrypted on-device database (still
+          # off by default in the browser; only the desktop app turns it on),
+          # revokes the replaced refresh token on a repeated sign-in, and keeps
+          # .env files out of the image. The server talks to no outside host
+          # 1.20.0 did not (the new dictionary host is the desktop app's). It
+          # keeps /api/health, the impersonation route, the "Support session
+          # <jti>" app-password name and the /contacts, /calendar and /files nav
+          # links the feature-visibility CSS hides.
+          #
+          # 1.21.2 closes a security review (10 GHSAs, all covering 1.21.0) and is
+          # taken inside its soak for them: a same-server user could make a forged
+          # mail look verified (GHSA-prh8-7whf-3x6r), the stored sign-in outlived
+          # the session limit (GHSA-c4wh-3943-pqfr), a refused credential was
+          # still sent to Stalwart outside the failed-login budget
+          # (GHSA-gccm-j6rm-xjmf). Its breaking changes miss this Deployment: the
+          # shared-store password check applies only with REDIS_URL, the issuer
+          # check only to OAuth with several sign-in servers. The impersonation
+          # JWT check, the app-password name and /api/health are unchanged. The
+          # mail view moves under the /en/ locale prefix; an old /mail/… address
+          # redirects there. Sender logos are drawn in child processes
+          # (up to 2, 128 MB heap each), so watch memory against the limit below.
+          #
+          # 1.21.3 serves the mail view at /mail again: 1.21.2's release index
+          # listed its locale-prefixed builds first, so that is what ran here
+          # (the feature-visibility CSS matches both forms). It trusts a message's
+          # Authentication-Results only when the topmost Received header from
+          # Stalwart names the header's authserv-id, so mail that arrived with
+          # another server's verdict only (imported mail) shows none. It caps the
+          # request bodies held at once (REQUEST_BODY_BUDGET_MB, default 128) and
+          # runs on Node 26.13.1. The impersonation route, the app-password name
+          # and /api/health are unchanged. Rolling back to 1.21.2 is safe.
+          #
+          # 1.22.0 runs Next.js 16.4.6, past GHSA-pc58-hwjq-p385 (a forwarded
+          # response desynchronises clients behind a proxy that pipelines
+          # HTTP/1.1; Traefik's Go client does not). 1.22.1 is taken inside its
+          # soak for two fixes that reach this Deployment: settings sync
+          # (SETTINGS_SYNC_ENABLED) accepted a stored password after the mail
+          # server stopped accepting it (GHSA-pgpj-r2xr-985r), and Safari
+          # skipped the link checks in mail (GHSA-6rf3-m93r-mrwg). The new
+          # features stay off until set: team
+          # mailboxes, remote pictures through the server, an internal JMAP
+          # URL, PLUGIN_FRAME_SUBDOMAIN, ICAL_ALLOWED_LOCAL_ORIGINS. The server
+          # talks to no outside host 1.21.3 did not. The impersonation route,
+          # its app password (no permission limit, "Support session <jti>"),
+          # /api/health, the image's user, port and static CSS path, and the
+          # /contacts, /calendar and /files nav links are unchanged.
+          # Do not roll back past 1.22.1.
+          #
+          # 1.22.2 has no advisory: favourite folders, saved searches, a mail
+          # saved as a template, SSO from an iPhone Home Screen web app (this
+          # Deployment sets no SSO), and the client waits a minute after Stalwart
+          # refuses a stored password instead of retrying. DOMPurify 3.5.0,
+          # postal-mime 4.2.1. The Dockerfile, /api/health, the impersonation
+          # route and its app password, and the nav links are untouched; the
+          # server talks to no new outside host. Settings only gain keys
+          # (favoriteFolders, savedSearches), so 1.22.1 reads them.
+          image: ghcr.io/bulwarkmail/webmail@sha256:707097284fdb66163c6fc4a6349fb0b82029054097063eb257b017eee2832e83
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: [ALL]
+          env:
+            # JMAP server URL — must be browser-reachable because
+            # Bulwark's SPA fetches `${JMAP_SERVER_URL}/.well-known/jmap`
+            # tenant-side after login. Overlays override per env.
+            - name: JMAP_SERVER_URL
+              value: "https://stalwart.${DOMAIN}"
+            - name: ALLOW_CUSTOM_JMAP_ENDPOINT
+              value: "false"
+            - name: STALWART_FEATURES
+              value: "true"
+            - name: PORT
+              value: "3000"
+            - name: HOSTNAME
+              value: "0.0.0.0"
+            - name: NODE_ENV
+              value: "production"
+            - name: SETTINGS_SYNC_ENABLED
+              value: "true"
+            # Since 1.15.0 the "Remember me" box is hidden and every sign-in
+            # is remembered. Webmail is used on shared computers too: keep
+            # the box, so a session outlives the browser only when asked to.
+            - name: LOGIN_SHOW_REMEMBER_ME
+              value: "true"
+            - name: ADMIN_DATA_DIR
+              value: "/app/data/admin"
+            - name: SETTINGS_DATA_DIR
+              value: "/app/data/settings"
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bulwark-secrets
+                  key: ADMIN_PASSWORD
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: bulwark-secrets
+                  key: SESSION_SECRET
+            # Impersonation envs (Bulwark issue #296). When all three are
+            # set Bulwark exposes GET /api/auth/impersonate?token=<jwt>.
+            # JWT contract: HS256, ≥32-char secret, claims
+            # {iss="platform-api/webmail", iat, exp, jti, mailbox};
+            # lifetime ≤300s; replay-protected via in-memory jti LRU.
+            # BULWARK_JWT_AUTH_SECRET MUST equal platform-api's
+            # WEBMAIL_JWT_SECRET so platform-api can sign tokens Bulwark
+            # verifies. bootstrap.sh generates one shared value.
+            - name: BULWARK_JWT_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: bulwark-secrets
+                  key: BULWARK_JWT_AUTH_SECRET
+            # Read Stalwart master credentials DIRECTLY from mail-secrets
+            # — same Secret that Roundcube and the tenant-bundle Jobs use.
+            # Previously these two keys were mirrored into bulwark-secrets
+            # at bootstrap and the mirror could drift on every rotation
+            # (rotateWebmailMasterPassword only patches mail-secrets). With
+            # a direct reference the mirror disappears entirely.
+            #
+            # CRITICAL — env var NAMES: the pinned
+            # Bulwark image (v1.6.7, sha256:4ee0f0b…) reads the master
+            # credentials from BULWARK_STALWART_MASTER_USER +
+            # BULWARK_STALWART_MASTER_PASSWORD (verified in the compiled
+            # .next/server/app/api/auth/impersonate/route.js — it only
+            # references the BULWARK_-prefixed names). A change
+            # stripped the prefix on the wrong assumption that upstream
+            # reads the unprefixed names; that left the master creds
+            # `undefined` inside Bulwark, so /api/auth/impersonate silently
+            # returned 404 "Not found" for EVERY token → all webmail
+            # login/impersonation broke. We now provide BOTH spellings
+            # from the same mail-secrets keys: the prefixed pair is what
+            # v1.6.7 consumes, the unprefixed pair is forward-compat in
+            # case a future image flips to Roundcube's unprefixed
+            # convention. Harmless to set both (identical values).
+            - name: BULWARK_STALWART_MASTER_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mail-secrets
+                  key: STALWART_MASTER_USER
+            - name: BULWARK_STALWART_MASTER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mail-secrets
+                  key: STALWART_MASTER_PASSWORD
+            - name: STALWART_MASTER_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mail-secrets
+                  key: STALWART_MASTER_USER
+            - name: STALWART_MASTER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mail-secrets
+                  key: STALWART_MASTER_PASSWORD
+            # Issuer claim Bulwark checks against (defaults to
+            # "platform-api/webmail" in the route handler — set
+            # explicitly so the contract is self-documenting on
+            # both sides).
+            - name: BULWARK_JWT_AUTH_ISSUER
+              value: "platform-api/webmail"
+            # Trust extra root CAs (optional platform-extra-ca-trust secret, mounted below)
+            # for Bulwark's server-side https fetch to Stalwart JMAP (JMAP_SERVER_URL =
+            # https://stalwart.${DOMAIN}). On private/test-CA clusters (bootstrap
+            # --acme-server, e.g. the VM integration tier's Pebble) the public trust store
+            # lacks that root and the passthrough fails TLS (UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+            # → JMAP 500). Empty/absent bundle is fine on public-LE clusters.
+            - name: NODE_EXTRA_CA_CERTS
+              value: /etc/ssl/platform-extra-ca/ca-bundle.crt
+          ports:
+            - containerPort: 3000
+              name: http
+              protocol: TCP
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+              # A2.5: consolidated mail-stack PVC. Bulwark
+              # subtree at subPath=bulwark; Stalwart sees the parent dir
+              # via subPath=stalwart. Both mount the same mail-stack-data
+              # PVC on the active mail node.
+              subPath: bulwark
+            # shadow /app/.next/static/css with the
+            # initContainer-prepared CSS (pristine bundle + appended
+            # feature-visibility overrides). The image's layer is read-
+            # only; this mount replaces it for the running Pod.
+            - name: css-overlay
+              mountPath: /app/.next/static/css
+              readOnly: true
+            # Extra root-CA bundle for NODE_EXTRA_CA_CERTS (see env above). Optional:
+            # absent on public-LE clusters, seeded (--trust-ca / VM-tier Pebble) on
+            # private-CA clusters.
+            - name: extra-ca-trust
+              mountPath: /etc/ssl/platform-extra-ca
+              readOnly: true
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "128Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            # A2.5: switched from the old Longhorn `bulwark-data`
+            # PVC to the consolidated `mail-stack-data` local-path PVC.
+            # Co-located with Stalwart on mailActiveNode. Legacy bulwark-data
+            # PVC is kept for 48-72h safety period (consolidation Stage 3).
+            claimName: mail-stack-data
+        # ephemeral scratch space the initContainer
+        # populates with the modified CSS. Replaced on every Pod start.
+        - name: css-overlay
+          emptyDir:
+            sizeLimit: 4Mi
+        # Webmail feature-visibility ConfigMap, mounted into the
+        # initContainer only. Reconciled by platform-api's
+        # webmail-feature-css scheduler (see ADR-039 + the module at
+        # backend/src/modules/webmail-feature-css/).
+        - name: feature-overrides
+          configMap:
+            name: webmail-feature-overrides
+            optional: false
+        # A4: standby DaemonSet's hostPath. Only mounted
+        # into the restore-state init container — main Bulwark
+        # container does NOT see it (data is copied into the PVC).
+        - name: standby-data
+          hostPath:
+            path: /var/lib/mail-stack-standby
+            type: DirectoryOrCreate
+        # Scratch dir for restic restore (init container only).
+        # Sized 200Mi — Bulwark's bulwark/ subtree is ~60 KB; restic
+        # restore writes nested var/lib/mail-stack/ tree then we cp
+        # to /app/data. Pod-lifecycle ephemeral.
+        - name: restore-tmp
+          emptyDir:
+            sizeLimit: 200Mi
+        # Optional extra root-CA trust bundle (mirrored into the mail namespace by
+        # bootstrap alongside the platform-namespace copy). Empty/absent on public-LE
+        # clusters; seeded with the private/test root on --acme-server clusters.
+        - name: extra-ca-trust
+          secret:
+            secretName: platform-extra-ca-trust
+            optional: true

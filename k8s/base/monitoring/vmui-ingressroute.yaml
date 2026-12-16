@@ -1,0 +1,58 @@
+# VMUI / query-API path route on the ADMIN host (no dedicated subdomain).
+#
+# https://admin.<apex>/metrics/…  →  vmsingle:8428 (which serves
+# everything under /metrics via -http.pathPrefix — no stripPrefix here,
+# so VMUI's asset and API paths line up without rewriting).
+#
+# Why a path instead of metrics.<apex>:
+# one fewer public hostname + LE certificate + DNS name; TLS rides the
+# admin host's existing certificate (Traefik picks it by SNI from the
+# platform-ingress router's store). NO spec.tls here: the websecure
+# entrypoint carries `http.tls=true`, so every router on it is TLS
+# already — and an empty `tls: {}` gets normalised to null somewhere in
+# the Flux kustomize→SSA pipeline, which the Traefik CRD rejects
+# (caught live: the platform Kustomization sat Ready=False
+# on exactly that dry-run error while local `kubectl kustomize`
+# rendered the empty map fine).
+#
+# The match assumes the DEFAULT admin host `admin.${DOMAIN}` (the same
+# assumption the dev overlay's ingress-upload carve-out makes). An
+# operator who relocates the admin panel via system-settings
+# adminPanelUrl must adjust this route too.
+#
+# Priority 100 (explicit, matching the ingress-upload precedent) wins
+# over the reconciler-managed catch-all `Host(admin.<apex>)` route.
+# The two-part match is segment-safe: a bare PathPrefix(`/metrics`)
+# would also swallow e.g. /metricsfoo.
+#
+# The IngressRoute carries the `admin-ui=true` label so the overlay's
+# admin-auth-gate component provides the `admin-auth-cookie` Middleware.
+# This gates BOTH the VMUI explorer and the raw /api/v1/query* surface —
+# metrics can leak tenant hostnames and traffic shapes, so the whole
+# prefix sits behind the platform_session cookie.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: vmsingle-ui
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    insula.host/admin-ui: "true"
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: "Host(`admin.${DOMAIN}`) && (Path(`/metrics`) || PathPrefix(`/metrics/`))"
+      kind: Rule
+      priority: 100
+      middlewares:
+        - name: admin-auth-cookie
+          namespace: traefik
+        - name: inflight-per-client
+          namespace: traefik
+        - name: compress
+          namespace: traefik
+      services:
+        - name: vmsingle
+          namespace: monitoring
+          port: 8428

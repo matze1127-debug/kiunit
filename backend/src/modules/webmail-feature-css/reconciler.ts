@@ -1,0 +1,330 @@
+/**
+ * Webmail feature-visibility CSS reconciler.
+ *
+ * the platform default ships with Contacts / Calendar /
+ * Files hidden in the webmail UIs (Bulwark + Roundcube). Operators
+ * can re-enable each independently via admin → Email → Webmail
+ * settings. The user-visible mechanism is **CSS-only** — Stalwart's
+ * DAV endpoints stay reachable so DAV clients (Thunderbird, iOS,
+ * macOS Contacts, etc.) keep working.
+ *
+ * Architecture:
+ *
+ *   platform_settings (3 boolean keys)
+ *           │
+ *           ▼
+ *   reconcileWebmailFeatureCss(db, k8s)
+ *           │
+ *           ├─ computes two CSS blobs (Bulwark + Roundcube) whose
+ *           │  `display: none !important` rules cover the nav-bar
+ *           │  selectors for each feature that is currently hidden.
+ *           │
+ *           ├─ writes them into a ConfigMap
+ *           │  `mail/webmail-feature-overrides` with data keys
+ *           │  `bulwark-overrides.css` + `roundcube-overrides.css`.
+ *           │
+ *           └─ stamps a `insula.host/feature-css-hash`
+ *              annotation on the Bulwark + Roundcube Deployment
+ *              `spec.template.metadata.annotations` so a content
+ *              change triggers a rolling restart (Pods pick up the
+ *              new CSS at startup — Roundcube wrapper script copies
+ *              the file into the webroot; Bulwark initContainer
+ *              appends to the bundled Tailwind CSS).
+ *
+ * Idempotent: if the ConfigMap + annotation already match the
+ * expected hash, the reconciler is a no-op.
+ *
+ * Selectors(locked by Phase-0 image inspection on):
+ *
+ *   Bulwark v1.6.7  — nav items rendered as `<a href="/contacts">`,
+ *   `<a href="/calendar">`, `<a href="/files">`. Use `[href$="/x"]`
+ *   to also match locale-prefixed routes (`/en/contacts`, …).
+ *
+ *   Roundcube Elastic skin — `a.button.contacts` (taskbar entry).
+ *   Calendar / Files plugins are not installed; the CI guard
+ *   `ci-roundcube-plugins-check.sh` rejects them, so no Roundcube
+ *   rules are emitted for those features.
+ */
+
+import * as crypto from 'node:crypto';
+import type * as k8s from '@kubernetes/client-node';
+import type { Logger } from 'pino';
+import type { Database } from '../../db/index.js';
+import { MERGE_PATCH } from '../../shared/k8s-patch.js';
+import { getWebmailFeatureVisibility } from '../webmail-settings/service.js';
+
+export const WEBMAIL_FEATURE_CM_NAME = 'webmail-feature-overrides';
+export const WEBMAIL_FEATURE_CM_NAMESPACE = 'mail';
+export const WEBMAIL_FEATURE_CM_BULWARK_KEY = 'bulwark-overrides.css';
+export const WEBMAIL_FEATURE_CM_ROUNDCUBE_KEY = 'roundcube-overrides.css';
+export const WEBMAIL_FEATURE_HASH_ANNOTATION =
+  'insula.host/feature-css-hash';
+export const WEBMAIL_FEATURE_FIELD_MANAGER =
+  'platform-api-webmail-feature-css';
+
+// Match the names in k8s/base/{bulwark,roundcube}/deployment.yaml. If
+// either Deployment is renamed, this constant + the manifest must
+// move together (CI guard `ci-webmail-feature-css-check.sh` enforces).
+export const BULWARK_DEPLOY_NAME = 'bulwark';
+export const ROUNDCUBE_DEPLOY_NAME = 'roundcube';
+
+/**
+ * Compose the Bulwark override CSS from the visibility flags.
+ *
+ * Returns an empty string when ALL three features are visible — the
+ * ConfigMap entry then carries an empty CSS body, which produces a
+ * Bulwark image that ships exactly the upstream UI (no override
+ * applied). This is the "re-enable everything" exit path the
+ * operator gets from flipping all three flags to true.
+ */
+export function renderBulwarkOverrideCss(
+  visibility: {
+    readonly webmailShowContacts: boolean;
+    readonly webmailShowCalendar: boolean;
+    readonly webmailShowFiles: boolean;
+  },
+): string {
+  const rules: string[] = [];
+  if (!visibility.webmailShowContacts) {
+    // Catches `/contacts`, `/en/contacts`, etc.
+    rules.push('a[href$="/contacts"]');
+  }
+  if (!visibility.webmailShowCalendar) {
+    rules.push('a[href$="/calendar"]');
+  }
+  if (!visibility.webmailShowFiles) {
+    rules.push('a[href$="/files"]');
+  }
+  if (rules.length === 0) return '';
+  return [
+    '/* webmail-feature-css reconciler — Bulwark overrides.',
+    '   Hides nav entries for features the operator has not enabled.',
+    '   Stalwart DAV endpoints remain reachable for native clients. */',
+    `${rules.join(', ')} { display: none !important; }`,
+    '',
+  ].join('\n');
+}
+
+export function renderRoundcubeOverrideCss(
+  visibility: {
+    readonly webmailShowContacts: boolean;
+  },
+): string {
+  if (visibility.webmailShowContacts) return '';
+  return [
+    '/* webmail-feature-css reconciler — Roundcube overrides.',
+    '   Hides the Address Book taskbar icon (Elastic skin).',
+    '   Stalwart CardDAV endpoint remains reachable. */',
+    'a.button.contacts { display: none !important; }',
+    '',
+  ].join('\n');
+}
+
+/**
+ * SHA-256 of the two CSS blobs joined with a null byte — used as the
+ * annotation value that triggers Bulwark/Roundcube Pod restarts when
+ * content changes. 16-hex prefix is plenty for change detection
+ * without bloating the annotation; the full hash isn't needed because
+ * the worst-case collision is "no restart on a change", which the 5-min
+ * scheduler tick auto-recovers from on the next pass.
+ */
+export function computeFeatureCssHash(
+  bulwarkCss: string,
+  roundcubeCss: string,
+): string {
+  return crypto
+    .createHash('sha256')
+    .update(bulwarkCss)
+    .update('\x00')
+    .update(roundcubeCss)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+interface ConfigMapShape {
+  metadata?: { name?: string; namespace?: string };
+  data?: Record<string, string>;
+}
+
+interface DeploymentShape {
+  spec?: {
+    template?: {
+      metadata?: {
+        annotations?: Record<string, string>;
+      };
+    };
+  };
+}
+
+export interface FeatureCssClients {
+  readonly core: k8s.CoreV1Api;
+  readonly apps: k8s.AppsV1Api;
+}
+
+export interface FeatureCssReconcileResult {
+  readonly hash: string;
+  readonly cmCreated: boolean;
+  readonly cmUpdated: boolean;
+  readonly bulwarkAnnotated: boolean;
+  readonly roundcubeAnnotated: boolean;
+}
+
+/**
+ * One reconcile pass. Reads platform_settings, computes the CSS
+ * content, applies the ConfigMap, and stamps deployment annotations
+ * to trigger restarts when content changed.
+ *
+ * Failures are isolated: ConfigMap apply failure surfaces as a throw
+ * (caller can log + retry); annotation patches fail soft so a stuck
+ * Bulwark Deployment doesn't block Roundcube convergence.
+ */
+export async function reconcileWebmailFeatureCss(
+  db: Database,
+  clients: FeatureCssClients,
+  log: Pick<Logger, 'info' | 'warn' | 'error'>,
+): Promise<FeatureCssReconcileResult> {
+  const visibility = await getWebmailFeatureVisibility(db);
+  const bulwarkCss = renderBulwarkOverrideCss(visibility);
+  const roundcubeCss = renderRoundcubeOverrideCss(visibility);
+  const hash = computeFeatureCssHash(bulwarkCss, roundcubeCss);
+
+  // ─── Ensure the ConfigMap exists with the current content ────────
+  let cmCreated = false;
+  let cmUpdated = false;
+  const desiredData: Record<string, string> = {
+    [WEBMAIL_FEATURE_CM_BULWARK_KEY]: bulwarkCss,
+    [WEBMAIL_FEATURE_CM_ROUNDCUBE_KEY]: roundcubeCss,
+  };
+
+  let live: ConfigMapShape | null = null;
+  try {
+    live = (await clients.core.readNamespacedConfigMap({
+      name: WEBMAIL_FEATURE_CM_NAME,
+      namespace: WEBMAIL_FEATURE_CM_NAMESPACE,
+    } as unknown as Parameters<typeof clients.core.readNamespacedConfigMap>[0])) as ConfigMapShape;
+  } catch (err) {
+    const statusCode = (err as { statusCode?: number; code?: number })?.statusCode
+      ?? (err as { code?: number })?.code;
+    if (statusCode !== 404) {
+      log.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        'webmail-feature-css: ConfigMap read failed (non-404) — bailing this pass',
+      );
+      throw err;
+    }
+    // 404 → create below.
+    live = null;
+  }
+
+  if (!live) {
+    await clients.core.createNamespacedConfigMap({
+      namespace: WEBMAIL_FEATURE_CM_NAMESPACE,
+      body: {
+        metadata: {
+          name: WEBMAIL_FEATURE_CM_NAME,
+          namespace: WEBMAIL_FEATURE_CM_NAMESPACE,
+          labels: {
+            'app.kubernetes.io/part-of': 'hosting-platform',
+            'app.kubernetes.io/component': 'webmail',
+            'app.kubernetes.io/managed-by': WEBMAIL_FEATURE_FIELD_MANAGER,
+          },
+          annotations: {
+            [WEBMAIL_FEATURE_HASH_ANNOTATION]: hash,
+          },
+        },
+        data: desiredData,
+      },
+    } as unknown as Parameters<typeof clients.core.createNamespacedConfigMap>[0]);
+    cmCreated = true;
+    log.info({ hash }, 'webmail-feature-css: ConfigMap created');
+  } else {
+    const drift =
+      live.data?.[WEBMAIL_FEATURE_CM_BULWARK_KEY] !== bulwarkCss
+      || live.data?.[WEBMAIL_FEATURE_CM_ROUNDCUBE_KEY] !== roundcubeCss;
+    if (drift) {
+      await clients.core.patchNamespacedConfigMap(
+        {
+          name: WEBMAIL_FEATURE_CM_NAME,
+          namespace: WEBMAIL_FEATURE_CM_NAMESPACE,
+          body: {
+            metadata: {
+              annotations: { [WEBMAIL_FEATURE_HASH_ANNOTATION]: hash },
+            },
+            data: desiredData,
+          },
+        } as unknown as Parameters<typeof clients.core.patchNamespacedConfigMap>[0],
+        MERGE_PATCH,
+      );
+      cmUpdated = true;
+      log.info({ hash }, 'webmail-feature-css: ConfigMap updated (drift detected)');
+    }
+  }
+
+  // ─── Stamp hash on Deployment pod-template annotations ───────────
+  //
+  // We only patch when the live annotation differs — repeated patches
+  // would otherwise log noise without changing state. The patch
+  // targets `spec.template.metadata.annotations` (not the top-level
+  // Deployment metadata): that's what triggers a rolling restart in
+  // kube because the pod template hash changes.
+  const annotationBody = {
+    spec: {
+      template: {
+        metadata: {
+          annotations: { [WEBMAIL_FEATURE_HASH_ANNOTATION]: hash },
+        },
+      },
+    },
+  };
+
+  const stampDeployment = async (name: string): Promise<boolean> => {
+    try {
+      const dep = (await clients.apps.readNamespacedDeployment({
+        name,
+        namespace: WEBMAIL_FEATURE_CM_NAMESPACE,
+      } as unknown as Parameters<typeof clients.apps.readNamespacedDeployment>[0])) as DeploymentShape;
+      const current = dep.spec?.template?.metadata?.annotations?.[
+        WEBMAIL_FEATURE_HASH_ANNOTATION
+      ];
+      if (current === hash) return false;
+      await clients.apps.patchNamespacedDeployment(
+        {
+          name,
+          namespace: WEBMAIL_FEATURE_CM_NAMESPACE,
+          body: annotationBody,
+        } as unknown as Parameters<typeof clients.apps.patchNamespacedDeployment>[0],
+        MERGE_PATCH,
+      );
+      return true;
+    } catch (err) {
+      const statusCode = (err as { statusCode?: number; code?: number })?.statusCode
+        ?? (err as { code?: number })?.code;
+      // 404 = the engine isn't installed in this overlay (single-engine
+      // deployments). That's expected, not an error.
+      if (statusCode === 404) return false;
+      log.warn(
+        { err: err instanceof Error ? err.message : String(err), name },
+        'webmail-feature-css: Deployment annotation patch failed (non-blocking)',
+      );
+      return false;
+    }
+  };
+
+  const bulwarkAnnotated = await stampDeployment(BULWARK_DEPLOY_NAME);
+  const roundcubeAnnotated = await stampDeployment(ROUNDCUBE_DEPLOY_NAME);
+
+  if (bulwarkAnnotated || roundcubeAnnotated) {
+    log.info(
+      { hash, bulwarkAnnotated, roundcubeAnnotated },
+      'webmail-feature-css: Deployment(s) annotated → rolling restart',
+    );
+  }
+
+  return {
+    hash,
+    cmCreated,
+    cmUpdated,
+    bulwarkAnnotated,
+    roundcubeAnnotated,
+  };
+}

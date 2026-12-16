@@ -1,0 +1,187 @@
+# NetworkPolicy for Stalwart 0.16.
+#
+# Ingress:
+#   - Public mail ports (25/465/587/143/993/995/4190) — from anywhere
+#   - Management HTTP (8080) — from same namespace + platform namespace
+#     (platform-api JMAP proxying + ingress controller)
+#
+# Egress:
+#   - DNS (kube-system port 53)
+#   - Outbound SMTP (port 25) for direct MX delivery
+#   - Outbound SMTP submission (465/587) for commercial relays
+#   - HTTPS (443) for DNSBL, ACME, relay APIs
+#
+# NOTE (Phase 1 RocksDB migration): the egress rule for TCP 5432 to
+# the mail namespace (mail-db PostgreSQL) has been removed. RocksDB is
+# embedded on the local-path PVC — no outbound DB connection needed.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: stalwart-mail
+  namespace: mail
+  labels:
+    app: stalwart-mail
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: stalwart-mail
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Public mail ports — accept from anywhere
+    - from: []
+      ports:
+        - protocol: TCP
+          port: 25
+        - protocol: TCP
+          port: 465
+        - protocol: TCP
+          port: 587
+        - protocol: TCP
+          port: 143
+        - protocol: TCP
+          port: 993
+        - protocol: TCP
+          port: 995
+        - protocol: TCP
+          port: 4190
+    # Internal PROXY-protocol ports (12025/12465/12587/12143/12993/12995/14190).
+    # These are how the haproxy DaemonSet (hostNetwork) reaches Stalwart's
+    # dedicated `-proxy` listeners; the cross-node forward is masqueraded to
+    # a pod-CIDR tunnel IP (10.42.0.0/16), so the source appears in the pod
+    # CIDR. INTERNAL ONLY — they live on the ClusterIP Service
+    # `stalwart-mail-proxy`, never on `stalwart-mail` (whose NodePorts and
+    # externalIPs would publish them, and whose masqueraded traffic would
+    # pass this very rule), and have no hostPort.
+    - from:
+        - ipBlock:
+            cidr: 10.42.0.0/16
+      ports:
+        - protocol: TCP
+          port: 12025
+        - protocol: TCP
+          port: 12465
+        - protocol: TCP
+          port: 12587
+        - protocol: TCP
+          port: 12143
+        - protocol: TCP
+          port: 12993
+        - protocol: TCP
+          port: 12995
+        - protocol: TCP
+          port: 14190
+    # ACME HTTP-01 challenge (port 80) — from the Traefik ingress
+    # controller pods. ingress-acme.yaml (an IngressRoute on the `web`
+    # entrypoint) routes /.well-known/acme-challenge/* to Service:80 →
+    # this pod:80, where Stalwart's `http-acme` NetworkListener
+    # responds with the LE token.
+    #
+    # Traefik migration: ns `ingress-nginx` → `traefik`,
+    # pod label `app.kubernetes.io/name=ingress-nginx` →
+    # `app.kubernetes.io/name=traefik`. The ipBlock fallback to the
+    # full pod CIDR (10.42.0.0/16) is retained — Traefik uses hostPort
+    # (not hostNetwork) so the source IP from cross-node ACME hops
+    # appears as a Calico VXLAN tunnel IP in 10.42.0.0/16. Selector
+    # match covers same-node hops; CIDR match covers cross-node.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+        - ipBlock:
+            cidr: 10.42.0.0/16
+      ports:
+        - protocol: TCP
+          port: 80
+    # Management HTTP — open to all sources (from: []).
+    # Rationale: the kubelet connects from the node's primary public IP
+    # (e.g. 192.0.2.56) — NOT from the pod CIDR (10.42.0.0/16). A
+    # namespace+podSelector or pod-CIDR ipBlock rule would silently block
+    # startup/liveness/readiness probes, preventing the pod from ever
+    # becoming Ready. Allowing 0.0.0.0/0 is safe because port 8080 is the
+    # Stalwart management API which requires HTTP Basic auth for every
+    # request; there is no unauthenticated surface on this port.
+    # Traefik still gates the admin IngressRoute with the admin-auth-
+    # cookie ForwardAuth Middleware, so the port is not directly
+    # routable from the internet anyway (no hostPort, no externalIPs).
+    # See `project_calico_netpol_ipblock_fix.md`.
+    - from: []
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Outbound SMTP (direct MX delivery)
+    - to: []
+      ports:
+        - protocol: TCP
+          port: 25
+    # Outbound SMTP submission (commercial relays)
+    - to: []
+      ports:
+        - protocol: TCP
+          port: 465
+        - protocol: TCP
+          port: 587
+    # HTTPS for DNSBL, ACME (LE directory + nonce), relay APIs
+    - to: []
+      ports:
+        - protocol: TCP
+          port: 443
+    # HTTP for ACME (LE redirects /directory to HTTPS, but some
+    # operations use plain HTTP) and DNSBL HTTP fallbacks.
+    - to: []
+      ports:
+        - protocol: TCP
+          port: 80
+    # backup-rclone-shim in the platform namespace — needed by:
+    #   - the restore-state init container (restic restore from
+    #     offsite backup target)
+    #   - the snapshot-upload script during recovery flows
+    # The shim's own NetworkPolicy (in platform namespace) allows
+    # ingress from same-namespace by default; this egress completes
+    # the cross-namespace path. — recovery flow
+    # init container timed out reading from the shim's ClusterIP
+    # because mail-namespace egress was restricted to 25/465/587/443/80.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform
+          podSelector:
+            matchLabels:
+              app: backup-rclone-shim
+      ports:
+        - protocol: TCP
+          port: 9000
+
+    # the protect-from-silent-data-loss init container
+    # queries platform-api's /internal/mail/stalwart-data-expectation
+    # endpoint to decide whether refusing-to-fresh-start is the right
+    # call. Without this egress rule, the init container's curl would
+    # time out, the guard would fail-open, and the silent-loss this
+    # guard exists to prevent would be unprotected.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform
+          podSelector:
+            matchLabels:
+              app: platform-api
+      ports:
+        - protocol: TCP
+          port: 3000

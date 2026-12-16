@@ -1,0 +1,180 @@
+# Stalwart RocksDB backup CronJob — uses restic to back up the raw data directory.
+#
+# WHY direct restic rather than `stalwart -e`:
+#   `stalwart -e` opens the RocksDB database, which:
+#   (a) requires write access (RocksDB writes LOG.old on open even read-only), and
+#   (b) would conflict with the LOCK file held by the live Stalwart process.
+#   Restic reads the SST files + WAL at the filesystem level — no DB open needed.
+#   RocksDB's WAL replay on restore handles partial-write state, identical to
+#   crash recovery, so this produces a consistent backup.
+#
+# UPLOAD FLOW:
+#   Single container runs snapshot-upload.sh which:
+#   1. Exits 0 if RESTIC_REPOSITORY is not configured (upload is optional).
+#   2. Runs `restic backup /var/lib/stalwart/data` with `--exclude LOCK`.
+#   3. Runs `restic forget` with the operator's retention policy. It does NOT
+#      prune: RESTIC_PRUNE_MODE=platform below hands reclaiming to
+#      platform-api, which prunes the repo at most once a day
+#      (mail-admin/snapshot-prune.ts). Pruning on every run was ~all of this
+#      Job's backup-target traffic.
+#   4. Reports totalSnapshotSizeBytes + snapshotCount to the platform API.
+#
+# RESTORE FLOW:
+#   The restore-state initContainer in deployment.yaml checks for the
+#   CURRENT sentinel file. When absent, the restic Secret is present,
+#   and allow-restore annotation is "true", it runs `restic restore
+#   latest --target /restore-tmp` then copies the files into place.
+#   The backup path /var/lib/stalwart/data is preserved in the snapshot,
+#   so restored files land at /restore-tmp/var/lib/stalwart/data/.
+#
+# NODE AFFINITY:
+#   preferredDuringScheduling inter-pod affinity on
+#   app.kubernetes.io/component=stalwart places this Job on the same node
+#   as the Stalwart pod. The local-path PVC (stalwart-rocksdb-data) is
+#   node-local, so the Job must land on the correct node to mount it.
+#   preferred (not required) so the Job is not blocked when Stalwart is down.
+#
+# FLUX postBuild NOTE:
+#   All $$ in inline shell are Flux-postBuild-escaped ($$VAR → $VAR after
+#   Flux render). Do NOT change to single $ — Flux would substitute them.
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: stalwart-snapshot
+  namespace: mail
+  labels:
+    app.kubernetes.io/component: stalwart-snapshot
+  annotations:
+    # backup-coverage: excluded:cluster-infrastructure
+    ttlSecondsAfterFinished: "3600"
+    # R17.1 — spec.schedule is FULLY Flux-owned now;
+    # platform-api never patches it (the SSA tug-of-war chronicled in
+    # PRs #28/#34 is over). The cadence contract:
+    #   - Operator cadence == the default below → NATIVE mode: this
+    #     CronJob fires via k8s cron; spec.suspend follows the
+    #     backup-target gate (reconciler-owned — bootstrap's
+    #     Kustomization patch strips /spec/suspend from Flux's apply).
+    #   - Operator cadence != default (backup_schedules.mail.
+    #     cron_expression) → PLATFORM mode: the reconciler force-
+    #     suspends this CronJob (pure Job-template holder) and
+    #     platform-api's firing engine creates Jobs on the operator's
+    #     cron with deterministic per-minute names
+    #     (stalwart-snapshot-cron-<YYYYMMDDHHmm>).
+    # `Merge` is kept as the strongest valid ssa policy (the previous
+    # `IgnoreConflicts` was not a valid value at all — silently
+    # Override).
+    kustomize.toolkit.fluxcd.io/ssa: Merge
+spec:
+  # Default cadence 30min — the NATIVE-mode schedule, and the mode
+  # discriminator: an operator cadence equal to this value runs via
+  # k8s cron; anything else flips to platform-fired Jobs (see the
+  # annotation comment above). MUST stay in sync with
+  # DEFAULT_MAIL_SNAPSHOT_SCHEDULE in snapshot-cronjob-reconciler.ts.
+  schedule: "*/30 * * * *"
+  # Ships SUSPENDED. A restic backup with no target is pointless churn —
+  # the mail-snapshot reconciler (snapshot-cronjob-reconciler.ts) flips
+  # suspend=false only once a mail backup target is configured
+  # (system_settings.mail_snapshot_backup_store_id). Flux strips
+  # /spec/suspend so it never re-suspends an operator-enabled job.
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    # The backup-health watcher selects JOBS, not CronJobs, and the CronJob
+    # controller copies ONLY spec.jobTemplate.metadata onto the Jobs it
+    # creates — labels on the CronJob's own metadata never reach them.
+    # Proven on DEV: three labelled CronJobs firing normally,
+    # `kubectl get jobs -A -l insula.host/backup-health-watch=true` empty.
+    # PLATFORM mode fires Jobs from platform-api instead of the CronJob
+    # controller — renderManualSnapshotJob propagates this same block, so
+    # both firing paths land the same labels.
+    metadata:
+      labels:
+        insula.host/backup-health-watch: "true"
+        insula.host/backup-category: "dr"
+        insula.host/backup-severity: "critical"
+      annotations:
+        insula.host/backup-display-name: "Mail snapshot (Stalwart RocksDB)"
+    spec:
+      backoffLimit: 0
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: stalwart-snapshot
+        spec:
+          restartPolicy: Never
+          serviceAccountName: default
+          securityContext:
+            runAsNonRoot: false
+          affinity:
+            podAffinity:
+              preferredDuringSchedulingIgnoredDuringExecution:
+                - weight: 100
+                  podAffinityTerm:
+                    labelSelector:
+                      matchLabels:
+                        app.kubernetes.io/component: stalwart
+                    topologyKey: kubernetes.io/hostname
+                    namespaces:
+                      - mail
+          containers:
+            - name: upload
+              image: ghcr.io/insulahq/insula/tenant-backup-tools:latest # {"$imagepolicy": "flux-system:tenant-backup-tools"}
+              imagePullPolicy: Always
+              command: ["/usr/local/bin/snapshot-upload.sh"]
+              envFrom:
+                - secretRef:
+                    name: stalwart-snapshot-restic-repo
+                    optional: true
+                # Retention policy comes from a ConfigMap that the
+                # platform-api applyMailSnapshotRetention reconciler
+                # owns + updates on every backup_schedules[mail] write.
+                # ConfigMap is intentionally NOT part of the Flux kustomize
+                # tree — if Flux owned it, every reconcile cycle would
+                # revert the operator's retention to manifest defaults
+                # (— strategic-merge patch on the
+                # CronJob env array got overwritten by kustomize-controller).
+                # optional:true so a fresh cluster without the ConfigMap
+                # falls back to snapshot-upload.sh's --keep-last 48 default.
+                - configMapRef:
+                    name: mail-snapshot-retention
+                    optional: true
+              env:
+                - name: PLATFORM_API_URL
+                  value: "http://platform-api.platform.svc.cluster.local:3000"
+                # Forget only — platform-api prunes daily. Lives in the
+                # template, not the image, so an image newer than its
+                # manifest keeps pruning by itself rather than never.
+                - name: RESTIC_PRUNE_MODE
+                  value: "platform"
+                - name: PLATFORM_API_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: platform-api-sa-token
+                      key: token
+                      optional: true
+              volumeMounts:
+                # A2.5: mount the consolidated mail-stack
+                # PVC root (no subPath) so both stalwart/ + bulwark/
+                # subtrees end up in the same restic snapshot. The
+                # snapshot-upload.sh script reads DATA_DIR=/var/lib/mail-stack
+                # by default, with a legacy fallback to /var/lib/stalwart/data
+                # for pre-A2.5 clusters.
+                - name: stalwart-data
+                  mountPath: /var/lib/mail-stack
+                  readOnly: true
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+                limits:
+                  cpu: 500m
+                  memory: 1Gi
+          volumes:
+            - name: stalwart-data
+              persistentVolumeClaim:
+                # A2.5: consolidated PVC.
+                claimName: mail-stack-data

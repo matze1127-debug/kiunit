@@ -1,0 +1,207 @@
+# Services for Stalwart 0.16.
+#
+# FOUR Services (split — see history note below):
+#   stalwart-mail       — mail ports (25/465/587/143/993/4190), LoadBalancer,
+#                         externalTrafficPolicy: Local. The staging/production
+#                         overlays patch this to ClusterIP+externalIPs to bind
+#                         the node's public IP. externalIPs is a SERVICE-LEVEL
+#                         setting that claims ALL ports of the service on the
+#                         given IP via kube-proxy KUBE-EXT rules — those rules
+#                         WIN over CNI portmap (Traefik hostPort 80/443). To
+#                         avoid hijacking Traefik's port 80, http-acme MUST live
+#                         on a different Service.
+#   stalwart-mail-acme  — port 80 only (Stalwart's ACME HTTP-01 listener),
+#                         ClusterIP. Reached externally via the Traefik
+#                         IngressRoute in ingress-acme.yaml on the `web`
+#                         entrypoint, path-prefix /.well-known/acme-challenge/.
+#                         NEVER add externalIPs here — that would re-introduce
+#                         the same hijack on port 80.
+#   stalwart-mgmt       — management HTTP (8080), ClusterIP. Exposed via
+#                         ingress-mgmt.yaml on the `websecure` entrypoint.
+#   stalwart-mail-proxy — the PROXY-protocol listeners haproxy forwards to
+#                         (12025…14190), ClusterIP. NEVER on stalwart-mail:
+#                         its NodePorts / externalIPs would publish them.
+#
+# Port 443 (HTTPS API) is handled by the IngressRoute (ingress-mgmt.yaml)
+# which terminates TLS at Traefik. Stalwart itself listens on 8080 for
+# plain HTTP; Traefik adds TLS termination in front. This avoids needing
+# a wildcard cert inside the Stalwart pod for the management UI.
+#
+# Why the split: prior to, port 80 (http-acme) lived on the same
+# `stalwart-mail` Service as the mail ports. On clusters where that Service
+# was patched with externalIPs (single-VPS staging/production overlays), the
+# kube-proxy KUBE-EXT rule for <node-ip>:80 hijacked Traefik's hostPort 80
+# → backend Stalwart pod (which doesn't always have its http-acme listener up
+# on a fresh bootstrap because configure_stalwart_full can race) → connection
+# refused → cert-manager HTTP-01 challenges blocked for every other Certificate
+# in the cluster (admin/tenant/longhorn/bulwark/...). Caught fresh-bootstrap  # ci-no-longhorn: ignore
+# on testing.example.test.
+#
+# Dev overlay: patches stalwart-mail → NodePort (no LB controller in
+# DinD k3s). See k8s/overlays/dind/stalwart-mail/kustomization.yaml. The split
+# means dev no longer auto-allocates a NodePort for port 80 — fine, dev never
+# used Stalwart-native ACME (local-CA issues all certs in dev).
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stalwart-mail
+  namespace: mail
+  labels:
+    app: stalwart-mail
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: mail-server
+spec:
+  type: LoadBalancer
+  # Cluster (NOT Local): the staging/production externalIPs land on the
+  # NON-active HAProxy nodes (the active Stalwart node is excluded — see
+  # mail-admin/port-exposure-modes.ts). Under `Local`, kube-proxy's
+  # KUBE-EXTERNAL-SERVICES drops externalIP mail traffic on every node
+  # without a local Stalwart endpoint, i.e. exactly the HAProxy nodes →
+  # mail unreachable on all but the active node (multi-node HA broken).
+  # `Cluster` routes externalIP mail cluster-wide; the HAProxy DaemonSet's
+  # send-proxy-v2 re-injects the real client IP (see haproxy/configmap.yaml),
+  # so source-IP for SPF/DKIM is preserved despite kube-proxy masquerade.
+  # The dev overlay still `op: remove`s this (its Service is ClusterIP, which
+  # forbids externalTrafficPolicy). Was `Local`; after the
+  # ADR-053 prod-mirror staging exposed the multi-node HA-mail drop.
+  externalTrafficPolicy: Cluster
+  selector:
+    app: stalwart-mail
+  ports:
+    - name: smtp
+      port: 25
+      targetPort: smtp
+      protocol: TCP
+    - name: submissions
+      port: 465
+      targetPort: submissions
+      protocol: TCP
+    - name: submission
+      port: 587
+      targetPort: submission
+      protocol: TCP
+    - name: imap
+      port: 143
+      targetPort: imap
+      protocol: TCP
+    - name: imaps
+      port: 993
+      targetPort: imaps
+      protocol: TCP
+    - name: pop3s
+      port: 995
+      targetPort: pop3s
+      protocol: TCP
+    - name: sieve
+      port: 4190
+      targetPort: sieve
+      protocol: TCP
+---
+# Stalwart's PROXY-protocol listeners (12025/12465/12587/12143/12993/12995/
+# 14190) — how the haproxy DaemonSet reaches Stalwart with send-proxy-v2 (see
+# haproxy/configmap.yaml). These listeners TRUST their peer to state the real
+# client address, so nothing but haproxy may reach them. ClusterIP ONLY:
+#   - never on `stalwart-mail`: that Service is type LoadBalancer, which
+#     allocates a NodePort for every port on every node, and port-exposure
+#     sets externalIPs on it — either would publish these ports on public
+#     node addresses, and kube-proxy's masquerade makes that traffic arrive
+#     from a pod-CIDR address the listeners trust. Anyone could then claim
+#     any client address (SPF, IP bans, allow-lists).
+#   - never externalIPs, NodePort or hostPort here.
+# NetworkPolicy (networkpolicy.yaml) admits these ports from the pod CIDR only;
+# tenant pods may reach Stalwart's client ports alone.
+apiVersion: v1
+kind: Service
+metadata:
+  name: stalwart-mail-proxy
+  namespace: mail
+  labels:
+    app: stalwart-mail
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: mail-server
+spec:
+  type: ClusterIP
+  selector:
+    app: stalwart-mail
+  ports:
+    - name: smtp-proxy
+      port: 12025
+      targetPort: 12025
+      protocol: TCP
+    - name: submissions-proxy
+      port: 12465
+      targetPort: 12465
+      protocol: TCP
+    - name: submission-proxy
+      port: 12587
+      targetPort: 12587
+      protocol: TCP
+    - name: imap-proxy
+      port: 12143
+      targetPort: 12143
+      protocol: TCP
+    - name: imaps-proxy
+      port: 12993
+      targetPort: 12993
+      protocol: TCP
+    - name: pop3s-proxy
+      port: 12995
+      targetPort: 12995
+      protocol: TCP
+    - name: sieve-proxy
+      port: 14190
+      targetPort: 14190
+      protocol: TCP
+---
+# Stalwart-managed ACME HTTP-01 listener (Bootstrap.requestTlsCertificate=true
+# in bootstrap-plan-cm.yaml). ClusterIP ONLY — never give this externalIPs or a
+# hostPort. The Traefik IngressRoute in ingress-acme.yaml routes
+# `Host(mail.${DOMAIN}) && PathPrefix(/.well-known/acme-challenge/)` to this
+# service's port 80, which is the only path that should reach Stalwart's
+# http-acme listener from outside the cluster.
+#
+# Selector matches the same `app: stalwart-mail` pod as the mail Service —
+# the http-acme NetworkListener inside Stalwart binds the same pod on a
+# different container port (`http-acme`).
+apiVersion: v1
+kind: Service
+metadata:
+  name: stalwart-mail-acme
+  namespace: mail
+  labels:
+    app: stalwart-mail
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: mail-server
+spec:
+  type: ClusterIP
+  selector:
+    app: stalwart-mail
+  ports:
+    - name: http-acme
+      port: 80
+      targetPort: http-acme
+      protocol: TCP
+---
+# Management HTTP (WebAdmin UI + REST API + JMAP session endpoint).
+# Cluster-internal only; exposed externally via ingress-mgmt.yaml.
+# Named `stalwart-mgmt` to avoid collision with 0.15's
+# `stalwart-mail-mgmt` Service during the parallel-running transition.
+apiVersion: v1
+kind: Service
+metadata:
+  name: stalwart-mgmt
+  namespace: mail
+  labels:
+    app: stalwart-mail
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: mail-server
+spec:
+  type: ClusterIP
+  selector:
+    app: stalwart-mail
+  ports:
+    - name: mgmt-http
+      port: 8080
+      targetPort: mgmt-http
+      protocol: TCP

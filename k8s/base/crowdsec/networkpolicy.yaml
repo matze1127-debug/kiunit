@@ -1,0 +1,103 @@
+# Allow Traefik bouncer (in `traefik` namespace) AND platform-api (in
+# `platform` namespace) to reach the CrowdSec LAPI on :8080. platform-api
+# is required by /admin/security/crowdsec/* (Banned IPs tab in
+# /settings/security-hardening) — without it the list/status endpoints
+# time out with "This operation was aborted".
+# Also allow CrowdSec itself egress to api.crowdsec.net for the community
+# blocklist pull. Deny everything else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: crowdsec
+  namespace: crowdsec
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: waf
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: crowdsec
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform
+        # The log-processing agent DaemonSet ships alerts to this LAPI from
+        # inside this same namespace. Omitting it would not fail loudly: the
+        # agent would parse logs, detect probes and then silently fail to
+        # deliver a single alert, with the pod still Running and Ready. That
+        # is the identical shape as the platform-suspended outage — a pod that
+        # looks healthy because nothing on the delivery path is checked.
+        # The agent now runs in platform-system (hostPath vs this namespace's
+        # baseline PSA), so a bare podSelector — which only matches pods in the
+        # policy's OWN namespace — would silently match nothing. namespaceSelector
+        # AND podSelector in one `from` element keeps it scoped to just the agent
+        # rather than opening the whole namespace.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: crowdsec-agent
+        # RULE (kept after the crowdsec-retention CronJob was removed
+        # ): anything that talks to the LAPI must be listed here, and
+        # the symptom of forgetting is never an error, only silence. That
+        # omission would have bitten three times in one change — the
+        # placeholder pages, the agent, and the retention job.
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # DNS resolution.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Postgres, when the LAPI is configured for it (R35).
+    #
+    # WITHOUT THIS RULE THE MIGRATION SILENTLY FAILS. Verified on DEV
+    # DNS for system-db-rw.platform.svc resolves fine (10.43.65.96)
+    # and the TCP connect to :5432 HANGS until timeout. A LAPI pointed at
+    # Postgres would therefore start, fail to reach its database, and the
+    # symptom would be a CrowdSec that looks configured and does nothing —
+    # the same shape as every other defect in this series.
+    #
+    # Harmless while storage is SQLite: an egress allowance nothing dials.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform
+          podSelector:
+            matchLabels:
+              app: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    # Outbound HTTPS to api.crowdsec.net for the community blocklist.
+    # Operators in air-gapped environments must remove this rule + use
+    # a mirrored blocklist source (DISABLE_ONLINE_API + custom blocklist
+    # URL in the CrowdSec config) — out of scope for the baseline.
+    - to:
+        - ipBlock:
+            # 0.0.0.0/0 is too broad but the CrowdSec API uses CDN
+            # frontends whose IPs rotate. Operators with strict egress
+            # policies can pin the destination via FQDN egress firewall
+            # (we don't enforce that at the NetworkPolicy layer).
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443

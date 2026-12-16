@@ -1,0 +1,138 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: admin-panel
+  namespace: platform
+  labels:
+    app: admin-panel
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  # M14: replicas removed from manifest — owned by the platform-
+  # storage-policy reconciler (Apply HA / Apply Local). Without
+  # this removal, Flux's SSA would revert imperative scale changes
+  # back to the manifest value within ~30s. Fresh clusters land at
+  # k8s default = 1 until the policy fires for the first time.
+  selector:
+    matchLabels:
+      app: admin-panel
+  template:
+    metadata:
+      labels:
+        app: admin-panel
+    spec:
+      # DoNotSchedule for strict one-per-server placement.
+      # In HA mode every server runs an admin-panel pod, so node loss
+      # = lose 1 of N; survivors already serve, no rescheduling needed.
+      # Failover headroom (see backend/src/modules/platform-storage-policy/
+      # failover-headroom.ts) prevents this from wedging Pending pods.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          # Count only THIS revision's pods: during a rollout the old pods
+          # still match labelSelector, so without this every new pod skews
+          # onto whichever node held none of the old ones (a newly joined,
+          # empty node gets them all).
+          matchLabelKeys:
+            - pod-template-hash
+          labelSelector:
+            matchLabels:
+              app: admin-panel
+      containers:
+        - name: admin
+          image: ghcr.io/insulahq/insula/admin-panel:latest
+          ports:
+            - containerPort: 80
+              protocol: TCP
+          env:
+            # API_URL intentionally omitted — defaults to '' (same-origin).
+            # Frontend nginx proxies /api/* to platform-api:3000 internally.
+            - name: TENANT_PANEL_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: tenant-url
+                  optional: true
+            # Separate hostname for Stalwart's embedded web-admin SPA.
+            # Gated by ingress auth_request — the browser's platform_session
+            # cookie authenticates the whole iframe. Empty in prod until
+            # the stalwart.<apex> ingress is provisioned.
+            - name: STALWART_ADMIN_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: stalwart-admin-url
+                  optional: true
+            # Longhorn dashboard URL for the Storage Configuration iframe.
+            # a same-origin PATH on the admin host
+            # (/longhorn/, cookie-gated) — no cross-subdomain cookie
+            # concerns anymore.
+            - name: LONGHORN_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: longhorn-url
+                  optional: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              # No CPU limit — high-priority platform pod.
+              memory: 128Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            periodSeconds: 10
+          # Keep serving for 5 s after SIGTERM is due. Traefik drops this pod
+          # from its endpoints a moment after the pod starts terminating;
+          # without the pause the old pod exited at once and requests in that
+          # moment got 502 — measured on staging at each upgrade's swap (admin
+          # panel, then API, one 2-second sample each). The kubelet's own sleep
+          # action, so the image needs no sleep binary.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          volumeMounts:
+            # Operator-managed trusted-proxy CIDRs (Nodes & Storage →
+            # Trusted Proxies tab). Reconciled into the cluster-trusted-
+            # proxies ConfigMap by platform-api's cluster-trusted-proxies
+            # reconciler. nginx.conf.template includes
+            # /etc/nginx/conf.d/trusted-proxies.d/*.conf as a glob; the
+            # ConfigMap key 'trusted-proxies.conf' lands at that path.
+            - name: trusted-proxies
+              mountPath: /etc/nginx/conf.d/trusted-proxies.d
+              readOnly: true
+      volumes:
+        - name: trusted-proxies
+          configMap:
+            # Created on first reconciler tick; pod tolerates the absence
+            # of the ConfigMap via optional:true so cold-start works even
+            # before the reconciler has run.
+            name: cluster-trusted-proxies
+            optional: true
+            items:
+              - key: trusted-proxies.conf
+                path: trusted-proxies.conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: admin-panel
+  namespace: platform
+  labels:
+    app: admin-panel
+spec:
+  selector:
+    app: admin-panel
+  ports:
+    - port: 80
+      targetPort: 80
+      protocol: TCP

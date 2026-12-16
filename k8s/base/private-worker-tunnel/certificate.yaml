@@ -1,0 +1,58 @@
+# cert-manager Certificate for the Private Worker tunnel anchor host.
+#
+# Single FQDN tunnels.${DOMAIN} terminates every client's frpc dial-in
+# WebSocket (path-routed by /c/{slug}/). One cert, one DNS A/AAAA
+# record — no wildcard, no per-tunnel cert.
+#
+# ${DOMAIN} is substituted by Flux postBuild.substituteFrom in each
+# overlay (same pattern as every other Ingress/Certificate hostname in
+# this repo). The base must keep ${DOMAIN} literal — do not pre-render.
+#
+# Default issuer is the http01 ClusterIssuer because every install has
+# port 80 reachable for ACME challenges. Operators with DNS-01 wired
+# (PowerDNS, Cloudflare, Hetzner, Route53, ClouDNS) can patch this
+# Certificate via overlay to use letsencrypt-prod-dns01-powerdns (or
+# whichever DNS-01 ClusterIssuer matches their setup) — see
+# k8s/base/cert-manager/clusterissuer-letsencrypt-dns01-*.yaml.
+#
+# duration / renewBeforePercentage match the platform default used by the
+# other Let's Encrypt certificates: renew with a third of the issued lifetime
+# left, whatever lifetime the CA chose.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: tunnels-platform-domain
+  namespace: platform-system
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: private-worker-tunnel
+  annotations:
+    # R16 seed-then-disown (see anchor-ingress.yaml): platform-api owns the live
+    # dnsNames so a platform-apex rename re-issues this cert for
+    # tunnels.<newApex>. Flux seeds tunnels.${DOMAIN} then steps back.
+    kustomize.toolkit.fluxcd.io/reconcile: disabled
+spec:
+  secretName: tunnels-platform-domain-tls
+  duration: 2160h    # 90d (Let's Encrypt max)
+  # A third of the ISSUED lifetime, whatever the CA chose (backend certificates/renewal-policy.ts).
+  renewBeforePercentage: 33
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+  dnsNames:
+    - tunnels.${DOMAIN}
+  issuerRef:
+    # Substituted, never literal — matches every other platform Certificate
+    # (stalwart-mail/ingress-mgmt.yaml) and
+    # platform-config's cluster-issuer-name. Pinned to Let's Encrypt prod, this
+    # cert could never be issued on a private apex: HTTP-01 has no route from
+    # the public ACME server, so tunnels.<apex> fell back to the Traefik default
+    # cert and integration-private-worker.sh failed on a CN mismatch.
+    name: "${CLUSTER_ISSUER_NAME}"
+    kind: ClusterIssuer
+    group: cert-manager.io

@@ -1,0 +1,91 @@
+# Dependencies
+node_modules
+
+# Build output
+dist/
+build/
+*.tsbuildinfo
+
+# Environment
+.env
+.env.*
+!.env.example
+!.env.local.example
+
+# Integration test profile — operator's real cluster coordinates + confidential
+# external-target credentials. NEVER commit. The committed template is
+# scripts/integration.env.example (placeholders only).
+# Any local profile variant (integration.env, integration.env.testing-backup, …)
+# — these hold REAL cluster creds. The committed example stays tracked.
+scripts/integration.env
+scripts/integration.env.*
+!scripts/integration.env.example
+
+# DR-drill profile — age private key path, drill target host, report webhook
+# token. Far too sensitive for a public-repo Actions secret, which is exactly
+# why the drill runs locally / on a private host, never in public CI. Template
+# is scripts/dr-drill.env.example (placeholders only).
+scripts/dr-drill.env
+
+# Ephemeral-VM-test profile — operator's real Unraid storage paths + driver /
+# host-SSH coordinates. Local-only; committed template is
+# scripts/vm-integration-tests/config.example.env (placeholders only).
+scripts/vm-integration-tests/config.env
+scripts/vm-integration-tests/lab.env
+
+# Vite
+frontend/*/dist/
+
+# Docker
+docker-compose.override.yml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Linux FUSE temporary files (get created when an open file is unlinked)
+.fuse_hidden*
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Test coverage
+coverage/
+
+# Playwright
+test-results/
+playwright-report/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Secrets (never commit)
+*.pem
+*.key
+credentials.json
+
+# Playwright auth tokens (regenerated per test run)
+e2e/.auth/
+
+# Dex OIDC local config (may contain client secrets)
+config/dex/
+
+# Test artifacts
+test-artifacts/
+
+# Claude Code IDE config
+.claude/
+.claire/
+.local.build-state
+shellcheck-v0.10.0/
+shellcheck-v0.10.0.linux.x86_64.tar.xz
+.local.k8s-rendered.yaml
+
+# platform-ops SEA build output (W17)
+dist-platform-ops/
+documentation/docs/.changelog-body.md
+documentation/site/

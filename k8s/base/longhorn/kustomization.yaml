@@ -1,0 +1,20 @@
+# Longhorn: only the bits the platform itself defines. The Longhorn
+# operator/CSI stack is installed separately (via Flux HelmRelease or
+# the cluster bootstrap script) into the `longhorn-system` namespace.
+# This kustomization wires the dashboard Ingress + any backup policies
+# that should live in git.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ui-ingress.yaml
+  - recurring-jobs.yaml
+  # M2: platform-managed StorageClass tiers (system-ha / tenant-local
+  # / tenant-ha / mail-local / mail-ha). Additive to the default
+  # `longhorn` class installed by the Helm chart — existing PVCs
+  # continue to work.
+  - storageclasses.yaml
+  # CSI VolumeSnapshotClass — bridges Longhorn snapshots into the
+  # Kubernetes snapshot.storage.k8s.io API so CNPG bootstrap.recovery.
+  # volumeSnapshots can consume them (postgres PITR without S3).
+  - csi-snapshots.yaml

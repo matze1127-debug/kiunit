@@ -1,0 +1,960 @@
+# Stalwart 0.16 Deployment.
+#
+# WHY Deployment (not StatefulSet):
+#   With RocksDB on a local-path PVC the pod is inherently pinned to the
+#   node that owns the PVC. A Deployment still enables proper rolling
+#   updates — maxSurge=0/maxUnavailable=1 kills the old pod first, then
+#   the new pod binds the same PVC on the same node.
+#
+# CONFIG (direct ConfigMap mount):
+#   RocksDB config.json is static — no PG credentials, no env-var
+#   substitution. The ConfigMap is mounted DIRECTLY at /etc/stalwart.
+#   No initContainer needed for config rendering.
+#
+# BOOTSTRAP FLOW:
+#   On first deploy the RocksDB data directory is empty. The restore-state
+#   initContainer checks for /var/lib/stalwart/data/CURRENT (RocksDB
+#   sentinel). If absent AND stalwart-snapshot-restic-repo is configured,
+#   it downloads the latest snapshot via restic restore and copies the
+#   raw RocksDB files into place. Otherwise Stalwart starts with an empty DataStore.
+#   STALWART_RECOVERY_ADMIN env var provides a temporary HTTP-Basic
+#   credential so stalwart-cli can POST the bootstrap plan before any
+#   permanent admin exists.
+#
+# RELOADER:
+#   Stakater Reloader rolls the Deployment when stalwart-config
+#   ConfigMap or stalwart-admin-creds or stalwart-snapshot-restic-repo
+#   Secret changes.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stalwart-mail
+  namespace: mail
+  labels:
+    app: stalwart-mail
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: mail-server
+  annotations:
+    # Stakater Reloader: roll on config or credentials change.
+    # stalwart-snapshot-restic-repo: rolling on backup-target change
+    # ensures restore-state on next pod start picks up new credentials.
+    configmap.reloader.stakater.com/reload: "stalwart-config,mail-stack-rsyncd-config"
+    secret.reloader.stakater.com/reload: "stalwart-admin-creds,stalwart-snapshot-restic-repo"
+    # Field-ownership note:
+    #
+    # Three fields on this Deployment are mutated at runtime by
+    # platform-api and are intentionally NOT declared in this manifest:
+    #   - `template.spec.containers[stalwart].ports[*].hostPort`
+    #       owned by `platform-api.port-exposure` — toggled when
+    #       switching between thisNodeOnly / allServerNodes modes.
+    #   - `template.spec.affinity.nodeAffinity`
+    #       owned by `platform-api.migration` — set on every migration
+    #       to pin the pod to the target node.
+    #   - `metadata.annotations[mail.platform/allow-restore]`
+    #       owned by `platform-api.migration` — set during migration to
+    #       trigger the `restore-state` initContainer.
+    #
+    # Because none of these are in the manifest, Flux's non-force SSA
+    # reconcile never includes them in its apply body — no conflict, no
+    # revert. The `kustomize.toolkit.fluxcd.io/ssa: merge` annotation
+    # that used to live here was REMOVED: testing showed
+    # the annotation's actual effect is "force-conflicts=true regardless
+    # of Kustomization.spec.force", which IS the opposite of its name.
+spec:
+  # Rolling-update strategy: kill the old pod BEFORE scheduling the new
+  # one. Stalwart binds 7 hostPorts (25/465/587/143/993/995/4190); k8s default
+  # `RollingUpdate{maxSurge:1,maxUnavailable:0}` would schedule the new
+  # pod first — on a single-node cluster it stays Pending forever because
+  # the old pod still owns the hostPorts, classic deadlock. On multi-node
+  # HA, this still rolls one pod at a time (replicas-1 keep serving SMTP
+  # / IMAP). Recreate strategy would briefly drop *all* replicas and is
+  # rejected for that reason. See project_testing_bootstrap_2026_05_08.md.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  # stalwart-rocksdb-ha: replicas pinned to 1 because
+  # the RocksDB DataStore lives on a local-path PVC (ReadWriteOnce,
+  # node-local). Multiple replicas would leave additional pods Pending
+  # with Multi-Attach errors. DR is handled via snapshot+restore
+  # migration (see backend/src/modules/mail-admin/migration.ts) +
+  # auto-failover (dr-watcher.ts), not via replica count.
+  # stalwart-mail was removed from STATELESS_DEPLOYMENTS in the
+  # platform-storage-policy reconciler so HA toggle no longer touches it.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: stalwart-mail
+  template:
+    metadata:
+      labels:
+        app: stalwart-mail
+        app.kubernetes.io/part-of: hosting-platform
+        app.kubernetes.io/component: stalwart
+      annotations:
+        # Declarative hostPort manifest read by firewall-reconciler:
+        # each port listed here is added to the host's nft `tenant_ports_tcp`
+        # set when this pod is scheduled onto that node, and removed when
+        # it leaves. Static bootstrap.sh rules already accept these
+        # ports unconditionally (lines 877-884) so this annotation is
+        # belt-and-suspenders, but it keeps the runtime-firewall view of
+        # the cluster consistent.
+        insula.host/firewall-tcp-ports: "25,465,587,143,993,995,4190"
+    spec:
+      terminationGracePeriodSeconds: 300
+      # Spread Stalwart pods one-per-node so any node IP that lands
+      # external mail traffic has a local pod to receive it. Combined
+      # with hostPort=containerPort below, traffic to <any-node>:25/587/etc
+      # is bound directly by the local Stalwart process — no kube-proxy
+      # DNAT round-trip across nodes (which can't work for hostPort anyway).
+      #
+      # DoNotSchedule: the
+      # hostPort binding makes ScheduleAnyway strictly worse here. With
+      # ScheduleAnyway + replicas=3 on a 2-node cluster, K8s places two
+      # pods on one node — the second pod's hostPort=25/etc bind
+      # collides with the first and the pod CrashLoopBackOffs. With
+      # DoNotSchedule, the orphan pod stays Pending (visible alarm)
+      # until a third node returns. Apply HA scaling 1↔3 still works:
+      # K8s schedules as many pods as fit, the rest sit Pending — no
+      # deadlock, just a transparent under-scaled service. On a fully
+      # populated 3-node cluster, behavior is identical to ScheduleAnyway.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          # Count only THIS revision's pods: during a rollout the old pods
+          # still match labelSelector, so without this every new pod skews
+          # onto whichever node held none of the old ones (a newly joined,
+          # empty node gets them all).
+          matchLabelKeys:
+            - pod-template-hash
+          labelSelector:
+            matchLabels:
+              app: stalwart-mail
+      securityContext:
+        runAsNonRoot: false  # the image runs as uid 2000 (`stalwart`); some init containers run as their image's user
+        # Stalwart runs from a copy of its binary WITHOUT the image's
+        # cap_net_bind_service file capability (see the stalwart-binary init
+        # container), so the unprivileged user needs this to bind the mail ports
+        # (25/143/465/587/993/995/4190/80). Namespaced to this pod's network
+        # namespace; a Kubernetes "safe" sysctl, allowed by default.
+        # CI: scripts/ci-stalwart-launcher-check.sh + scripts/test-stalwart-launcher.sh.
+        sysctls:
+          - name: net.ipv4.ip_unprivileged_port_start
+            value: "0"
+      initContainers:
+        # protect-from-silent-data-loss: refuse to start
+        # Stalwart with an empty PVC when the platform DB still
+        # references Stalwart-side principal IDs. Without this guard,
+        # a fresh-PVC + allow-restore=false combination silently boots
+        # Stalwart with NO accounts → tenant Domains, mailboxes, DKIM
+        # keys all orphaned with no warning. This has happened TWICE in
+        # dev.
+        #
+        # The guard queries platform-api's
+        # /internal/mail/stalwart-data-expectation endpoint (anonymous
+        # — no sensitive data, network-policy-gated) and compares
+        # `expectedPrincipals` to the PVC inventory. If DB says we have
+        # mailboxes but PVC is empty, refuse with a clear operator
+        # message + remediation instructions.
+        #
+        # Fail-OPEN on platform-api unreachable: better to allow a
+        # legitimate fresh-start than to brick the cluster on a
+        # transient backend outage. The case we're catching here is
+        # the DELIBERATE-looking-but-actually-accidental wipe.
+        - name: protect-from-silent-data-loss
+          image: curlimages/curl:8.23.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              ALLOW_RESTORE=$$(cat /podinfo/allow-restore 2>/dev/null || echo "false")
+              ALLOW_FRESH_START=$$(cat /podinfo/allow-fresh-start 2>/dev/null || echo "false")
+              if [ "$$ALLOW_RESTORE" = "true" ] || [ "$$ALLOW_FRESH_START" = "true" ]; then
+                echo "protect-from-silent-data-loss: override annotation set — bypassing guard"
+                exit 0
+              fi
+              # fix: the volumeMount uses subPath=stalwart so
+              # /var/lib/stalwart/data IS the RocksDB DataStore directory
+              # (not the consolidated PVC root which also hosts bulwark/).
+              # The canonical "RocksDB exists" sentinel is the CURRENT
+              # MANIFEST file; check it directly. Previous logic counted
+              # entries at the PVC root without subPath and saw exactly
+              # 2 dirs (bulwark+stalwart) on every healthy install — so
+              # the >2 threshold mis-fired and bricked staging1 with
+              # CrashLoopBackOff even though the DataStore was intact.
+              if [ -f /var/lib/stalwart/data/CURRENT ]; then
+                echo "protect-from-silent-data-loss: RocksDB CURRENT MANIFEST present — DataStore exists, skip check"
+                exit 0
+              fi
+              # Belt-and-braces: any *.sst file also implies a real
+              # DataStore (CURRENT may be momentarily absent during a
+              # RocksDB recovery flush).
+              if ls /var/lib/stalwart/data/*.sst >/dev/null 2>&1; then
+                echo "protect-from-silent-data-loss: SST files present — DataStore exists, skip check"
+                exit 0
+              fi
+              # PVC empty + no override. Check if DB has expected data.
+              # Fail-open on backend unreachable (10s timeout) — bricking
+              # the cluster on platform-api outage is worse than allowing
+              # the accidental wipe we're guarding against.
+              URL="http://platform-api.platform.svc.cluster.local:3000/api/v1/internal/mail/stalwart-data-expectation"
+              echo "protect-from-silent-data-loss: empty PVC + no override — querying $$URL"
+              RESP=$$(curl -sS --max-time 10 "$$URL" 2>/dev/null || echo "")
+              if [ -z "$$RESP" ]; then
+                echo "protect-from-silent-data-loss: WARNING — platform-api unreachable; allowing fresh-start (fail-open). Drift will be detected later by stalwart-principals-sync."
+                exit 0
+              fi
+              # JSON parsing without jq: grep + sed. Response shape:
+              # {"data":{"expectedPrincipals":N,"expectedDomains":M}}
+              EXPECTED=$$(echo "$$RESP" | sed -n 's/.*"expectedPrincipals":[[:space:]]*\([0-9]*\).*/\1/p')
+              EXPECTED=$${EXPECTED:-0}
+              if [ "$$EXPECTED" -le 0 ]; then
+                echo "protect-from-silent-data-loss: DB has 0 Stalwart-linked mailboxes — fresh-start safe"
+                exit 0
+              fi
+              echo ""
+              echo "═════════════════════════════════════════════════════════════════════════"
+              echo "  REFUSING TO FRESH-START — TENANT ACCOUNTS WOULD BE LOST"
+              echo ""
+              echo "  Platform DB references $$EXPECTED mailbox principal(s), but the"
+              echo "  Stalwart PVC at /var/lib/stalwart/data is empty."
+              echo ""
+              echo "  A fresh start here would PERMANENTLY orphan every mailbox + tenant"
+              echo "  Domain. This guard exists because the same silent-loss event has"
+              echo "  happened TWICE in dev (2026-05-25 + 2026-05-28)."
+              echo ""
+              echo "  TO RESTORE FROM RESTIC (recommended):"
+              echo "    kubectl patch deploy -n mail stalwart-mail --type=merge -p \\\\"
+              echo '      '"'"'{"spec":{"template":{"metadata":{"annotations":{"mail.platform/allow-restore":"true"}}}}}'"'"
+              echo ""
+              echo "  TO DELIBERATELY ACCEPT THE LOSS (e.g., greenfield install):"
+              echo "    kubectl patch deploy -n mail stalwart-mail --type=merge -p \\\\"
+              echo '      '"'"'{"spec":{"template":{"metadata":{"annotations":{"mail.platform/allow-fresh-start":"true"}}}}}'"'"
+              echo ""
+              echo "  Then scale the Deployment back up."
+              echo "═════════════════════════════════════════════════════════════════════════"
+              echo ""
+              exit 1
+          volumeMounts:
+            - name: stalwart-data
+              mountPath: /var/lib/stalwart/data
+              # fix: subPath:stalwart matches the main container
+              # and restore-state init. Without subPath, this container
+              # sees the consolidated PVC root (bulwark/+stalwart/) and
+              # the entry-count heuristic mis-fires on every healthy
+              # install — bricking the pod with the "REFUSING TO FRESH
+              # START" CrashLoop even though the DataStore is intact.
+              subPath: stalwart
+            - name: pod-annotations
+              mountPath: /podinfo
+        # restore-state: download + import the latest Stalwart DataStore
+        # snapshot when the RocksDB data directory is empty AND the
+        # stalwart-snapshot-restic-repo Secret is configured.
+        #
+        # SENTINEL CHECK: /var/lib/stalwart/data/CURRENT is the RocksDB
+        #   MANIFEST file — its presence means a valid DataStore exists.
+        #   If it exists, the restore is skipped unconditionally.
+        #
+        # RESTIC RESTORE: if RESTIC_REPOSITORY is set (from the
+        #   stalwart-snapshot-restic-repo Secret), we restore the latest
+        #   snapshot to /restore-tmp, then run `stalwart -i` to import it.
+        #
+        # EXIT POLICY:
+        #   - Cold-start (allow-restore=false): exit 0 even when restic
+        #     fails — operator hasn't authorised a restore, fresh-start
+        #     is intentional for new clusters and lets the pod come up.
+        #   - Restore-required (allow-restore=true OR FAST PATH path):
+        #     exit 1 if all restore attempts fail. CrashLoopBackOff is
+        #     CORRECT here: silent data loss is much worse than mail
+        #     downtime, and the operator needs to fix the backup target
+        #     (or accept data loss by clearing the allow-restore
+        #     annotation manually) before Stalwart should start.
+        #
+        # (post-staging-tenant-domain-loss investigation):
+        #   The original "ALWAYS exit 0" policy was the root cause of the
+        # 19:23 silent data-loss on staging. Single-attempt
+        #   `restic restore` with no preflight + always-exit-0 meant any
+        #   transient network blip during a failover wiped tenant data
+        #   while the migration state machine happily marked state=done.
+        #   See migration.ts:verifyRestoreContent for the corresponding
+        #   post-condition check that catches drift if this path is ever
+        #   bypassed.
+        #
+        # $$ ESCAPING: all shell variables use $$ (double-dollar) to
+        #   survive Flux postBuild substituteFrom rendering. Flux collapses
+        #   $$VAR → $VAR before applying the manifest; sh then expands.
+        - name: restore-state
+          image: ghcr.io/insulahq/insula/tenant-backup-tools:latest # {"$imagepolicy": "flux-system:tenant-backup-tools"}
+          imagePullPolicy: Always
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              SENTINEL=/var/lib/stalwart/data/CURRENT
+              APPLIED_MARKER=/var/lib/stalwart/data/.restore-applied-at
+              ALLOW_RESTORE=$$(cat /podinfo/allow-restore 2>/dev/null || echo "false")
+              # Diagnostic dump: the downwardAPI propagation
+              # has bitten us a few times — print what we actually see in
+              # /podinfo so post-mortems don't require pod-still-alive logs.
+              echo "restore-state DIAG: /podinfo contents:"
+              for f in /podinfo/*; do
+                [ -f "$$f" ] && echo "  $$f = '$$(cat "$$f")'"
+              done
+              echo "restore-state DIAG: PVC initial inventory:"
+              ls /var/lib/stalwart/data 2>&1 | head -5
+              echo "  ... ($$(ls /var/lib/stalwart/data 2>/dev/null | wc -l) entries)"
+              # Per-snapshot restore: the annotation may persist
+              # on the pod template across many pod restarts. Make this
+              # idempotent by recording the LAST applied snapshot id in a
+              # sentinel inside the data dir. Restart sequence:
+              #   • PRE_RESTORE_ID empty       → existing flow (FAST PATH /
+              #                                  restic-latest / SENTINEL skip)
+              #   • PRE_RESTORE_ID == applied  → no-op (already restored
+              #                                  this id; just start Stalwart)
+              #   • PRE_RESTORE_ID != applied  → wipe + restic restore <id>
+              #                                  + write applied marker
+              #
+              # This means the migration NEVER needs to clear the
+              # restore-snapshot-id annotation (which would trigger a
+              # rollout churn — old pod killed, new pod created without the
+              # annotation, init container short-circuits, etc.). The
+              # annotation can live on the pod template forever; safety is
+              # provided by the applied marker.
+              PRE_RESTORE_ID=$$(cat /podinfo/restore-snapshot-id 2>/dev/null || echo "")
+              APPLIED_ID=$$(cat "$$APPLIED_MARKER" 2>/dev/null | head -1 || echo "")
+              if [ -n "$$PRE_RESTORE_ID" ] && [ "$$PRE_RESTORE_ID" = "$$APPLIED_ID" ]; then
+                echo "restore-state: per-snapshot restore '$$PRE_RESTORE_ID' already applied on this DataStore — no-op"
+                exit 0
+              fi
+              # NEVER wipe a DataStore this pod cannot replace. A per-snapshot
+              # request without allow-restore (or without a restic repository)
+              # used to wipe first and only THEN find it could not restore —
+              # fresh-starting an empty mail store. Seen on a VM failover drill:
+              # a restic escalation's `latest` outlived the migration (which
+              # cleared allow-restore), and the next restart emptied the
+              # just-restored store. The request is left for an operator.
+              if [ -n "$$PRE_RESTORE_ID" ] && [ -f "$$SENTINEL" ] \
+                 && { [ "$$ALLOW_RESTORE" != "true" ] || [ -z "$$RESTIC_REPOSITORY" ]; }; then
+                echo "restore-state: per-snapshot restore '$$PRE_RESTORE_ID' requested, but allow-restore is not set (or no restic repository) — KEEPING the existing DataStore instead of wiping it"
+                exit 0
+              fi
+              if [ -n "$$PRE_RESTORE_ID" ]; then
+                echo "restore-state: per-snapshot restore requested (id='$$PRE_RESTORE_ID', last applied='$$APPLIED_ID') — wiping any existing DataStore before restic"
+                # Remove every file + hidden file under the mount, but NOT
+                # the mount itself (rm -rf /var/lib/stalwart/data would fail
+                # on the mount point).
+                find /var/lib/stalwart/data -mindepth 1 -delete 2>&1 || true
+              elif [ -f "$$SENTINEL" ]; then
+                echo "restore-state: DataStore exists — skipping restore"
+                exit 0
+              fi
+              # A4: FAST PATH — restore from the standby copy the
+              # mail-stack-standby-replicate DaemonSet keeps on this node
+              # instead of paying the restic-restore network latency. A
+              # failover that lands on a standby-labelled node uses it;
+              # cold-start failover to an unlabelled node falls through to
+              # restic.
+              #
+              # The choice is standby-restore-pick.sh's (in this image,
+              # shared with Bulwark's restore-state so both halves of the
+              # mail stack agree): the FRESHER of the standby copy and the
+              # newest restic snapshot wins. A copy is only considered when
+              # its completeness marker and the RocksDB CURRENT file are
+              # there. A copy older than FAST_PATH_MAX_AGE_SECONDS (default
+              # 1800s) is still used when nothing fresher exists — it loses
+              # less than a fresh start — and the log says how old it is.
+              # (This replaced a hard 30-min gate that, with no restic
+              # configured, fell through to a FRESH START.)
+              #
+              # The standby copy lives in generations (gen/<epoch>, swapped
+              # atomically by the DaemonSet), so a complete one exists even
+              # while a long sync runs. The shared standby read lock is taken
+              # BEFORE the pick resolves a generation and held until this
+              # script exits, so the DaemonSet cannot prune the generation
+              # between being chosen and being copied.
+              #
+              # FAST PATH runs BEFORE the allow-restore guard because
+              # the .standby-complete marker is the local equivalent
+              # of operator approval — the standby DaemonSet only
+              # writes the marker after a successful pull, so the data
+              # is already operator-vetted. Without this ordering, a
+              # restore-based failover (which sets mailActiveNode but
+              # does not stamp the allow-restore annotation) would
+              # fresh-start with no data.
+              #
+              # Per-snapshot restore: if the operator chose a specific
+              # snapshot via /backups/mail, FAST PATH MUST be skipped —
+              # standby data is the LIVE state, the opposite of what the
+              # operator asked for. The restic step below honours the
+              # annotation.
+              STANDBY_SRC=""
+              PRE_RESTORE_ID=$$(cat /podinfo/restore-snapshot-id 2>/dev/null || echo "")
+              if [ -n "$$PRE_RESTORE_ID" ]; then
+                echo "restore-state: per-snapshot restore requested (id='$$PRE_RESTORE_ID') — FAST PATH would copy live data instead of chosen snapshot"
+              else
+                if [ -e /standby-data/.lock ]; then
+                  exec 9</standby-data/.lock
+                  flock -s -w 300 9 || echo "restore-state: could not take the standby read lock in 300s — continuing"
+                fi
+                PICK=$$(standby-restore-pick.sh stalwart CURRENT || echo none)
+                case "$$PICK" in
+                  "standby "*) STANDBY_SRC="$${PICK#standby }" ;;
+                  restic)
+                    # A complete standby copy passed over for a NEWER snapshot
+                    # is the fallback if that restore fails: it beats
+                    # crash-looping with no mail at all.
+                    STANDBY_FALLBACK=$$(RESTIC_REPOSITORY= standby-restore-pick.sh stalwart CURRENT 2>/dev/null || true)
+                    case "$$STANDBY_FALLBACK" in
+                      "standby "*) STANDBY_FALLBACK="$${STANDBY_FALLBACK#standby }" ;;
+                      *) STANDBY_FALLBACK="" ;;
+                    esac
+                    ;;
+                esac
+              fi
+              # restore_standby_fallback — used only on the restic failure
+              # paths below, and only when the pick passed over a standby copy.
+              restore_standby_fallback() {
+                [ -n "$${STANDBY_FALLBACK:-}" ] || return 1
+                echo "restore-state: the backup restore failed — falling back to the standby copy at $$STANDBY_FALLBACK (older than the snapshot, but complete)"
+                # The standby read lock taken before the pick is still held.
+                find /var/lib/stalwart/data -mindepth 1 -delete 2>/dev/null || true
+                cp -a "$$STANDBY_FALLBACK/." /var/lib/stalwart/data/
+              }
+              if [ -n "$$STANDBY_SRC" ]; then
+                echo "restore-state: FAST PATH — restoring the standby copy at $$STANDBY_SRC"
+                mkdir -p /var/lib/stalwart/data
+                if cp -a "$$STANDBY_SRC/." /var/lib/stalwart/data/ 2>&1; then
+                  echo "restore-state: standby-data copy complete ($(ls /var/lib/stalwart/data | wc -l) files) — skipping restic"
+                  exit 0
+                fi
+                # FAST PATH cp failed — falling through to restic. This is
+                # the failover-in-progress case: allow-restore is implicit
+                # via the standby marker, so a subsequent restic failure
+                # must also crash-loop (handled by RESTIC_REQUIRED below).
+                echo "restore-state: standby-data copy failed — falling through to restic (RESTIC_REQUIRED=true since this is a failover landing)"
+                RESTIC_REQUIRED=true
+              fi
+              if [ -z "$$RESTIC_REPOSITORY" ]; then
+                if [ "$${RESTIC_REQUIRED:-false}" = "true" ]; then
+                  echo "RESTORE-STATE-FATAL: RESTIC_REPOSITORY not set AND FAST PATH copy failed during failover — refusing to fresh-start because tenant data would be lost. Configure stalwart-snapshot-restic-repo Secret before retrying." >&2
+                  exit 1
+                fi
+                echo "RESTORE-STATE-WARNING: RESTIC_REPOSITORY not set — Stalwart will FRESH-START with no data. Operator action required."
+                echo "$$(date -Iseconds) reason=no-restic" > /var/lib/stalwart/data/.fresh-started-at
+                exit 0
+              fi
+              if [ "$$ALLOW_RESTORE" != "true" ] && [ "$${RESTIC_REQUIRED:-false}" != "true" ]; then
+                echo "RESTORE-STATE-WARNING: allow-restore annotation not set — Stalwart will FRESH-START with no data. Set mail.platform/allow-restore: \"true\" on the Deployment to enable restic restore."
+                mkdir -p /var/lib/stalwart/data
+                echo "$$(date -Iseconds) reason=allow-restore-not-set" > /var/lib/stalwart/data/.fresh-started-at
+                exit 0
+              fi
+              # Per-snapshot restore: if the operator triggered
+              # a point-in-time restore from /backups/mail, the annotation
+              # mail.platform/restore-snapshot-id holds the chosen restic
+              # id. Otherwise use `latest` (the default failover path).
+              # restic accepts EITHER the 8-char short id OR the 64-char
+              # full id; both are whitelisted here. Anything else falls
+              # back to `latest` so untrusted annotation values can never
+              # reach the restic command line.
+              RESTORE_ID=$$(cat /podinfo/restore-snapshot-id 2>/dev/null || echo "")
+              case "$$RESTORE_ID" in
+                ''|*[!0-9a-f]*) RESTORE_ID=latest ;;
+                *)
+                  ID_LEN=$$(printf %s "$$RESTORE_ID" | wc -c)
+                  if [ "$$ID_LEN" -ne 8 ] && [ "$$ID_LEN" -ne 64 ]; then
+                    RESTORE_ID=latest
+                  fi
+                  ;;
+              esac
+              echo "restore-state: empty DataStore + repo configured + (allow-restore=true OR failover-fallthrough) — restoring snapshot '$$RESTORE_ID'"
+              mkdir -p /var/lib/stalwart/data /restore-tmp
+
+              # Preflight: verify the backup target is reachable BEFORE
+              # spending minutes on a restore that will time out. `restic
+              # snapshots --latest 1` does a cheap LIST/HEAD on the repo
+              # backend and exits in 1-5s on success or fails fast with
+              # a clear error on DNS/auth/network/permission issues.
+              # Without this, a misconfigured backup-target Secret manifests
+              # as a confusing "restic restore failed" minutes later —
+              # caught on staging 19:23 (single-attempt restic
+              # restore timed out, no diagnostic context).
+              echo "restore-state: probing backup target reachability..."
+              if ! restic snapshots --latest 1 --quiet 2>&1; then
+                restore_standby_fallback && exit 0
+                echo "RESTORE-STATE-FATAL: backup target unreachable (restic snapshots probe failed) — refusing to start with empty data because allow-restore=true. Check stalwart-snapshot-restic-repo Secret, BackupTarget Service, and DNS." >&2
+                exit 1
+              fi
+
+              # EMPTY-SNAPSHOT WALK-BACK: resolve the ordered list of
+              # candidate snapshots to try. For `latest` we build a NEWEST→OLDEST
+              # list (capped at 10) so a POISONED empty snapshot — a 0-byte
+              # snapshot captured during a DR PVC-swap window; `latest` points at
+              # it and `restic restore latest` yields a tree with NO stalwart/ or
+              # data/ subdir → the old code FATAL'd "Snapshot is malformed" and
+              # crash-looped forever — can be SKIPPED in favour of the newest
+              # snapshot that actually holds a DataStore. (snapshot-upload.sh now
+              # also refuses to WRITE empty snapshots; this walk-back recovers
+              # repos already polluted by one.) A PINNED per-snapshot id is the
+              # operator's explicit choice, so its candidate list is just itself —
+              # never silently substitute a different snapshot.
+              if [ "$$RESTORE_ID" = "latest" ]; then
+                # Single-line python (YAML `|` block scalars break on a dedented
+                # continuation line — keep it one line with `;`, same as the
+                # freshness guard above). restic returns [] on an empty repo →
+                # empty output → the fallback below pins "latest".
+                CANDIDATES=$$(restic snapshots --json 2>/dev/null | python3 -c 'import sys,json; a=json.load(sys.stdin); a.sort(key=lambda s: s.get("time",""), reverse=True); print("\n".join(s.get("short_id","") for s in a if s.get("short_id")))' 2>/dev/null | head -10)
+                [ -z "$$CANDIDATES" ] && CANDIDATES="latest"
+              else
+                CANDIDATES="$$RESTORE_ID"
+              fi
+
+              # Try each candidate newest→oldest. Per candidate, retry the restic
+              # restore up to 3× for transient blips (rate limit, brief outage, S3
+              # 5xx clears within ~30s); then validate the restored tree holds a
+              # real DataStore. An EMPTY/malformed candidate (restic OK but no
+              # stalwart/ or data/ CURRENT) is skipped to the next-older snapshot.
+              RESTORED_DATA=""
+              CHOSEN_ID=""
+              for CAND in $$CANDIDATES; do
+                RESTORE_ATTEMPT=0
+                RESTORE_OK=false
+                while [ "$$RESTORE_ATTEMPT" -lt 3 ]; do
+                  RESTORE_ATTEMPT=$$((RESTORE_ATTEMPT + 1))
+                  echo "restore-state: restic restore attempt $${RESTORE_ATTEMPT}/3 (id=$$CAND)..."
+                  rm -rf /restore-tmp/* /restore-tmp/.* 2>/dev/null || true
+                  # The SELinux label is not restored: it belongs to the node a
+                  # file is written on. With it, a snapshot taken on a node
+                  # without SELinux fails on one with it (and the other way
+                  # round) on every attempt, though the data was written.
+                  if restic restore "$$CAND" --target /restore-tmp --exclude-xattr security.selinux 2>&1; then
+                    RESTORE_OK=true
+                    break
+                  fi
+                  echo "restore-state: attempt $${RESTORE_ATTEMPT} for '$$CAND' failed; cleaned /restore-tmp"
+                  if [ "$$RESTORE_ATTEMPT" -lt 3 ]; then
+                    echo "restore-state: sleeping 30s before retry..."
+                    sleep 30
+                  fi
+                done
+                if [ "$$RESTORE_OK" != "true" ]; then
+                  echo "restore-state: restic restore of '$$CAND' failed after 3 attempts — trying next-older snapshot (if any)"
+                  continue
+                fi
+                # Raw RocksDB backup: restic restores to /restore-tmp<original-path>.
+                # A2.5: the snapshot CronJob backs up /var/lib/mail-stack/
+                # (consolidated), so files land at /restore-tmp/var/lib/mail-stack/stalwart/.
+                # Legacy snapshots (pre-A2.5) backed up /var/lib/stalwart/data — fall back
+                # to that path for the retention window until all retained snapshots are new.
+                if [ -d /restore-tmp/var/lib/mail-stack/stalwart ]; then
+                  CAND_DATA=/restore-tmp/var/lib/mail-stack/stalwart
+                elif [ -d /restore-tmp/var/lib/stalwart/data ]; then
+                  CAND_DATA=/restore-tmp/var/lib/stalwart/data
+                else
+                  CAND_DATA=""
+                fi
+                # A snapshot is VALID only if it holds the RocksDB CURRENT sentinel —
+                # the exact "DataStore exists" test used everywhere else. An empty
+                # DR-window snapshot has neither the subtree nor CURRENT.
+                if [ -n "$$CAND_DATA" ] && [ -f "$$CAND_DATA/CURRENT" ]; then
+                  RESTORED_DATA="$$CAND_DATA"
+                  CHOSEN_ID="$$CAND"
+                  echo "restore-state: snapshot '$$CAND' holds a valid DataStore ($$CAND_DATA)"
+                  break
+                fi
+                echo "restore-state: snapshot '$$CAND' is EMPTY/malformed (no stalwart/ or data/ CURRENT) — skipping to next-older snapshot"
+              done
+              if [ -z "$$RESTORED_DATA" ]; then
+                restore_standby_fallback && exit 0
+                echo "RESTORE-STATE-FATAL: no restorable snapshot found — every candidate was unreachable or EMPTY/malformed (no DataStore tree). Refusing to fresh-start because tenant data would be silently lost. Pod will CrashLoopBackOff until the backup target is fixed OR the allow-restore annotation is cleared to acknowledge data loss. (snapshot-upload.sh's empty-store guard prevents NEW empty snapshots; investigate the snapshot CronJob output.)" >&2
+                exit 1
+              fi
+              if ! cp -a "$${RESTORED_DATA}/." /var/lib/stalwart/data/ 2>&1; then
+                restore_standby_fallback && exit 0
+                echo "RESTORE-STATE-FATAL: cp to /var/lib/stalwart/data failed after successful restic restore — refusing to fresh-start. Likely cause: PVC out of inodes or permission mismatch on local-path volume." >&2
+                exit 1
+              fi
+              echo "restore-state: restore complete from snapshot '$$CHOSEN_ID' ($$(ls /var/lib/stalwart/data | wc -l) files)"
+              # Idempotency marker: line 1 is the REQUESTED id (the annotation
+              # value, compared at the top — 'latest' included), line 2 the
+              # snapshot actually restored. Recording only the concrete id meant a
+              # `latest` request never read as applied: every restart wiped the
+              # restored store and restored again (or, without allow-restore,
+              # fresh-started it empty).
+              printf '%s\n%s\n' "$${PRE_RESTORE_ID:-$$CHOSEN_ID}" "$$CHOSEN_ID" > /var/lib/stalwart/data/.restore-applied-at
+          envFrom:
+            - secretRef:
+                name: stalwart-snapshot-restic-repo
+                optional: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/stalwart
+              readOnly: true
+            - name: stalwart-data
+              mountPath: /var/lib/stalwart/data
+              subPath: stalwart
+            - name: pod-annotations
+              mountPath: /podinfo
+              readOnly: true
+            # A4: mount the standby DaemonSet's hostPath
+            # so the FAST PATH in restore-state can read pre-staged
+            # data. The hostPath dir only exists on standby-labelled
+            # nodes; the init container's `if [ -d ... ]` guard makes
+            # the mount safe on other nodes (kubelet creates the empty
+            # dir via DirectoryOrCreate, the guard sees no CURRENT
+            # sentinel and falls through to restic).
+            - name: standby-data
+              mountPath: /standby-data
+              readOnly: true
+        # Copy the Stalwart binary into an emptyDir. A plain `cp` does not copy
+        # the security.capability xattr, so the copy has no file capability and
+        # the kernel starts it with AT_SECURE=0 — the only way glibc honours
+        # MALLOC_ARENA_MAX for it (in secure mode glibc drops malloc tunables).
+        # Binding the mail ports without the capability is what the pod's
+        # net.ipv4.ip_unprivileged_port_start sysctl is for.
+        # The image MUST be the same as the `stalwart` container's (CI guard).
+        - name: stalwart-binary
+          image: docker.io/stalwartlabs/stalwart:v0.16.27
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -eu
+              cp /usr/local/bin/stalwart /opt/stalwart-bin/stalwart.tmp
+              chmod 0555 /opt/stalwart-bin/stalwart.tmp
+              mv -f /opt/stalwart-bin/stalwart.tmp /opt/stalwart-bin/stalwart
+              if getcap /opt/stalwart-bin/stalwart 2>/dev/null | grep -q cap_; then
+                echo "stalwart-binary: the copy kept a file capability; glibc would ignore MALLOC_ARENA_MAX" >&2
+                exit 1
+              fi
+              echo "stalwart-binary: capability-free copy ready"
+          volumeMounts:
+            - name: stalwart-bin
+              mountPath: /opt/stalwart-bin
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+      containers:
+        - name: stalwart
+          image: docker.io/stalwartlabs/stalwart:v0.16.27
+          imagePullPolicy: IfNotPresent
+          # Launcher instead of the image ENTRYPOINT (/usr/local/bin/stalwart
+          # --config /etc/stalwart/config.json):
+          #   1. prctl(PR_SET_THP_DISABLE): transparent huge pages off for this
+          #      process only. The flag survives execve. Hosts keep their own
+          #      THP setting (Debian/RHEL default `always`, which e.g. MongoDB 8+
+          #      tenants want), but RocksDB's malloc arenas are partly used, and
+          #      under THP every touched 2 MiB stays resident. Measured on a
+          #      production node: 91 % of Stalwart's anonymous memory was THP.
+          #      Fail-open: without a syscall number for the CPU, or if prctl
+          #      fails, Stalwart starts with THP unchanged and a warning is logged.
+          #   2. exec the capability-free copy (stalwart-binary init container),
+          #      so MALLOC_ARENA_MAX below takes effect.
+          # perl is in every Debian image (perl-base is Essential). `$$` is
+          # Flux's escape for `$` (postBuild substitution).
+          # CI: scripts/ci-stalwart-launcher-check.sh (manifest invariants) and
+          # scripts/test-stalwart-launcher.sh (runs this launcher in the pinned
+          # image, as the cluster would).
+          command:
+            - perl
+            - -e
+            - |
+              my %nr = (x86_64 => 157, aarch64 => 167);
+              chomp(my $$arch = `uname -m`);
+              if (!exists $$nr{$$arch}) {
+                warn "stalwart-launcher: no prctl syscall number for $$arch; transparent huge pages unchanged\n";
+              } elsif (syscall($$nr{$$arch}, 41, 1, 0, 0, 0) != 0) {
+                warn "stalwart-launcher: PR_SET_THP_DISABLE failed ($$!); transparent huge pages unchanged\n";
+              }
+              exec { $$ARGV[0] } @ARGV or die "stalwart-launcher: exec $$ARGV[0]: $$!\n";
+            - --
+          args:
+            - /opt/stalwart-bin/stalwart
+            - --config
+            - /etc/stalwart/config.json
+          # The ConfigMap is mounted directly at /etc/stalwart so Stalwart
+          # picks up the fully-resolved config without any initContainer.
+          # Mail ports — NO hostPort here. Phase 7 streamline
+          # moved hostPort to a runtime-managed concern owned by
+          # `platform-api.port-exposure`:
+          #
+          #   mode=thisNodeOnly  → platform-api SSA-applies hostPort=<port>
+          #                        on every mail port (Stalwart binds the
+          #                        node's external IP directly)
+          #   mode=allServerNodes → platform-api SSA leaves hostPort unset
+          #                        (haproxy DaemonSet on every server-node
+          #                        binds the host ports + forwards to the
+          #                        Stalwart Service via PROXY Protocol v2)
+          #
+          # The manifest must NOT declare hostPort because SSA can claim
+          # fields but cannot UNSET fields owned by another manager.
+          # If hostPort were here, kustomize-controller would re-claim it
+          # on every reconcile (1-minute interval on staging), forcing
+          # an unwanted Stalwart pod rollover and binding hostPort —
+          # which conflicts with haproxy on the Stalwart-pod node in
+          # allServerNodes mode. Live E2E (harness Phase C3/C4) caught
+          # this on runs 2–8 before the manifest was rewritten.
+          #
+          # The mgmt-http (:8080) and http-acme (:80) container ports
+          # remain in the manifest because they're cluster-internal —
+          # no hostPort and no mode-flip needed.
+          ports:
+            - name: smtp
+              containerPort: 25
+              protocol: TCP
+            - name: submissions
+              containerPort: 465
+              protocol: TCP
+            - name: submission
+              containerPort: 587
+              protocol: TCP
+            - name: imap
+              containerPort: 143
+              protocol: TCP
+            - name: imaps
+              containerPort: 993
+              protocol: TCP
+            - name: pop3s
+              containerPort: 995
+              protocol: TCP
+            - name: sieve
+              containerPort: 4190
+              protocol: TCP
+            - name: mgmt-http
+              containerPort: 8080
+              protocol: TCP
+            # HTTP listener for ACME HTTP-01 challenge responses
+            # . Cluster-internal —
+            # no hostPort, no externalIPs. Traffic flows: LE →
+            # Traefik `web` entrypoint :80 → ingress-acme.yaml
+            # IngressRoute (path-prefix /.well-known/acme-challenge/*)
+            # → this Service:80 → this pod:80 → Stalwart's `http-acme`
+            # NetworkListener (configured in bootstrap-plan-cm.yaml).
+            - name: http-acme
+              containerPort: 80
+              protocol: TCP
+          env:
+            # STALWART_RECOVERY_ADMIN provides a temporary HTTP-Basic credential
+            # ("admin:<password>") so stalwart-cli can authenticate before the
+            # permanent admin account is created via the bootstrap plan.
+            # bootstrap.sh writes this value (format "admin:<recoveryPassword>")
+            # into stalwart-admin-creds Secret key "recoveryAdmin" before applying
+            # the overlay.  Optional so the Deployment can be applied before that
+            # Secret exists (bootstrap.sh creates it during the bootstrap flow).
+            - name: STALWART_RECOVERY_ADMIN
+              valueFrom:
+                secretKeyRef:
+                  name: stalwart-admin-creds
+                  key: recoveryAdmin
+                  optional: true
+            # Cap glibc malloc at 2 arenas. Stalwart's Rust code allocates
+            # through jemalloc; its embedded RocksDB is C++ and uses glibc
+            # malloc, which opened ~20-25 arenas of 64 MiB (one per busy
+            # thread) holding about twice what RocksDB uses. Only effective
+            # because the launcher runs the capability-free copy: for the
+            # image's own binary (cap_net_bind_service=ep → AT_SECURE=1) glibc
+            # ignores this variable. Cost: more malloc lock contention between
+            # RocksDB threads, small at mail-server concurrency.
+            - name: MALLOC_ARENA_MAX
+              value: "2"
+          volumeMounts:
+            - name: stalwart-bin
+              mountPath: /opt/stalwart-bin
+              readOnly: true
+            - name: config
+              mountPath: /etc/stalwart
+              readOnly: true
+            - name: stalwart-data
+              mountPath: /var/lib/stalwart/data
+              subPath: stalwart
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              # 512Mi OOM-killed Stalwart during the 20GB ingest
+              # stress test (loaded RSS runs 600-850MB at 15GiB of mail).
+              # Headroom per the stress report; see ADR-046 watch-items.
+              #
+              # Raised 1536Mi -> 1800Mi after a production OOM
+              # kill. The kill was anon-rss, i.e. genuine heap growth rather
+              # than reclaimable page cache, so the ceiling was the binding
+              # constraint and not a bookkeeping artifact.
+              #
+              # Raised 1800Mi -> 2Gi: at 1800Mi the container sat at its limit
+              # continuously (cgroup memory.events `max` in the hundreds of
+              # thousands), so the kernel kept evicting the page cache that
+              # RocksDB reads SST and blob files through, and mail reads went
+              # back to disk (millions of `workingset_refault_file`). The page
+              # cache is charged to this cgroup, so the limit must leave room
+              # for it on top of the heap. This is a ceiling, not a
+              # reservation: the request stays small, so small nodes still
+              # schedule the pod.
+              #
+              # Raised 2Gi -> 3Gi after a production OOM kill at 2Gi: anon
+              # 1.80 GiB plus 158 MiB of socket buffers, after 10 days of
+              # uptime, with transparent huge pages already off and the
+              # glibc arenas capped (the stalwart-binary launcher). The heap
+              # grows slowly over days, so this buys time between restarts
+              # rather than fixing the growth. The `stalwart-memory-near-limit`
+              # alert and the memory card on Email → Settings show how close
+              # it runs.
+              memory: 3Gi
+          startupProbe:
+            # exec probe: Stalwart 0.16 management API restricts remote
+            # connections by default. httpGet from the kubelet comes from
+            # the node's public IP (e.g. 192.0.2.56) which Stalwart
+            # rejects with FIN/RST. exec runs inside the pod (127.0.0.1),
+            # which Stalwart always accepts.
+            exec:
+              command: ["sh", "-c", "curl -sf http://127.0.0.1:8080/healthz/live"]
+            # RocksDB startup is much faster than PG schema migration.
+            # Keep 60*5s=300s grace for large DataStore replay on slow
+            # nodes; in practice RocksDB opens in <5s.
+            failureThreshold: 60
+            periodSeconds: 5
+            timeoutSeconds: 5
+          livenessProbe:
+            # Restarts Stalwart only after 15 min without an answer (30 × 30 s).
+            # Its daily data-store purge (02:00 UTC) can leave it answering
+            # nothing at all until the purge ends. On production a purge that
+            # rewrote the store (64.6 → 48.2 GB) took 329 s. The old window (3 × 20 s)
+            # sent SIGTERM mid-purge; Stalwart acted on it only when the purge
+            # let go, and with 300 s of grace a purge longer than ~7 min
+            # would be SIGKILLed half-done, then rerun and killed every night.
+            # A restart cannot bring mail back sooner while the purge holds
+            # it. A real hang is still announced after 5 min (SLO alert
+            # mail-server-down) and restarted here after 15. Upstream's own
+            # chart probes the same endpoint with no allowance for this.
+            exec:
+              command: ["sh", "-c", "curl -sf http://127.0.0.1:8080/healthz/live"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "curl -sf http://127.0.0.1:8080/healthz/live"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+        # A5: rsyncd sidecar that serves the consolidated
+        # mail-stack PVC read-only over the cluster network. Consumed
+        # by the mail-stack-standby-replicate DaemonSet on standby
+        # nodes for intra-cluster data replication WITHOUT requiring
+        # restic / offsite backup. Consistency model is the same as
+        # the legacy restic-based snapshot: filesystem-level read
+        # while Stalwart is live; RocksDB's WAL replay handles any
+        # partial-write state on restore. rsync's delta sync means
+        # steady-state bandwidth per 5-min cycle is bounded by WAL
+        # turnover, not DB size — even a multi-GB Stalwart only
+        # transfers a few MB per cycle.
+        - name: rsyncd
+          # The rsync the standby's replicate DaemonSet pulls with (same image,
+          # so client and server speak one rsync), and an image this pod
+          # already runs. instrumentisto/rsync-ssh stopped publishing builds,
+          # which left its rsync on known CVEs.
+          image: ghcr.io/insulahq/insula/tenant-backup-tools:latest # {"$imagepolicy": "flux-system:tenant-backup-tools"}
+          imagePullPolicy: IfNotPresent
+          command: ["rsync"]
+          args:
+            - "--daemon"
+            - "--no-detach"
+            - "--config=/etc/rsyncd.conf"
+            - "--port=873"
+            - "--log-file=/dev/stdout"
+          ports:
+            - name: rsync
+              containerPort: 873
+              protocol: TCP
+          volumeMounts:
+            - name: stalwart-data
+              mountPath: /data
+              readOnly: true
+            - name: rsyncd-config
+              mountPath: /etc/rsyncd.conf
+              subPath: rsyncd.conf
+              readOnly: true
+            # rsyncd writes its PID file to /tmp/rsyncd.pid (per the
+            # rsyncd.conf). readOnlyRootFilesystem:true rejects writes
+            # to the container rootfs, so /tmp needs its own emptyDir
+            # otherwise rsyncd crashes with EROFS on startup
+            # .
+            - name: rsyncd-tmp
+              mountPath: /tmp
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534  # nobody
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+      volumes:
+        - name: config
+          configMap:
+            name: stalwart-config
+        # Capability-free copy of the Stalwart binary (~100 MB), written by the
+        # stalwart-binary init container, mounted read-only into `stalwart`.
+        - name: stalwart-bin
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: stalwart-data
+          persistentVolumeClaim:
+            # A2.5: consolidated PVC. Stalwart subtree at
+            # subPath=stalwart on the volumeMounts above. Legacy PVC
+            # stalwart-rocksdb-data is kept in the cluster for 48-72h
+            # safety period.
+            claimName: mail-stack-data
+        # A5: rsyncd config for the sidecar above.
+        - name: rsyncd-config
+          configMap:
+            name: mail-stack-rsyncd-config
+        # /tmp for rsyncd PID file — required because the sidecar runs
+        # with readOnlyRootFilesystem:true.
+        - name: rsyncd-tmp
+          emptyDir:
+            sizeLimit: 10Mi
+        # A4: hostPath into the standby DaemonSet's
+        # pre-staged data dir. The restore-state init container uses
+        # this as a FAST PATH on failover; the main container does
+        # NOT mount it (data has already been copied into the PVC by
+        # then). DirectoryOrCreate so non-standby nodes don't fail
+        # the mount — the init container's existence guard handles it.
+        - name: standby-data
+          hostPath:
+            path: /var/lib/mail-stack-standby
+            type: DirectoryOrCreate
+        - name: pod-annotations
+          downwardAPI:
+            items:
+              - path: allow-restore
+                fieldRef:
+                  fieldPath: metadata.annotations['mail.platform/allow-restore']
+              # Per-snapshot restore: when set by the
+              # /backups/mail per-snapshot restore flow, the restore-state
+              # init container reads this and runs `restic restore <id>`
+              # instead of the default `restic restore latest`. Stamped
+              # by migration.ts:applyDeploymentAffinity, cleared by
+              # clearAllowRestoreAnnotation on success.
+              - path: restore-snapshot-id
+                fieldRef:
+                  fieldPath: metadata.annotations['mail.platform/restore-snapshot-id']

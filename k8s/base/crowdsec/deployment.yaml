@@ -1,0 +1,589 @@
+# CrowdSec local-API (LAPI) Deployment.
+#
+# A single-replica CrowdSec agent that hosts the Local API (LAPI) at
+# :8080 and exposes the bouncer endpoint at :8080/v1/decisions. The
+# Traefik bouncer plugin (loaded into the Traefik DaemonSet via
+# scripts/bootstrap.sh) queries this Service on each request to check
+# IP reputation.
+#
+# Architecture choice — LAPI-only, no log acquisition:
+#   * We are NOT scraping logs from Traefik / web servers here. Log
+#     parsing would require Calico-style sidecars on every pod and is
+#     a much bigger commitment. Instead, we rely entirely on the
+#     CrowdSec community blocklist (free tier) which already covers
+#     ~6M known-bad IPs (DDoS sources, scanners, brute-forcers).
+#   * The bouncer in Traefik queries this LAPI for decisions; the
+#     community blocklist is pulled on a 1-hour interval by CrowdSec
+#     itself (no operator action required).
+#
+# Persistence:
+#   * Postgres, once provisioned. /var/lib/crowdsec/data is scratch (emptyDir):
+#     the durable state lives in the CNPG cluster, so any pod can be replaced
+#     without losing decisions.
+#   * Before provisioning converges the LAPI falls back to SQLite in that
+#     emptyDir, and decisions then do NOT survive a restart. The retained PVC
+#     below holds the pre-R35 SQLite database and is no longer mounted.
+#   * Postgres is supported (R35) and is what the platform provisions: the
+#     crowdsec-db reconciler creates the role + database in the CNPG cluster
+#     and writes `crowdsec-db-credentials`, which the seed-config init
+#     container renders into db_config below. Without that Secret this stays
+#     on SQLite.
+#     NB: there is NO DB_TYPE/DB_HOST env route — the image honours no DB_*
+#     variables (verified against v1.7.8). Editing config.yaml is the only
+#     mechanism; see ROADMAP R35.
+#
+# Replica count is NOT set here — the crowdsec-db reconciler owns it, holding
+# the LAPI at 2 once it has confirmed (by querying the database) that Postgres
+# is the backend, and at 1 while it is SQLite. SQLite is single-writer, so the
+# scale is a consequence of the storage backend and never an assumption about
+# it. Each pod registers its own cscli identity via CUSTOM_HOSTNAME (see below);
+# a shared name would race on the shared database.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crowdsec
+  namespace: crowdsec
+  annotations:
+    # Roll when the agent credentials appear or change. The Secret is created
+    # out-of-band by host-migration 2026.9.9/0003, so it can land minutes or
+    # hours after this Deployment; the env refs above are `optional: true` so
+    # the LAPI starts without it, and this rolls the pod once it exists so the
+    # agent actually gets registered. Without this the LAPI would start, serve
+    # decisions, and never register the agent — healthy-looking and silently
+    # not doing the job.
+    #
+    # Reloader is deployed cluster-wide (kube-system) on dev, staging and
+    # production; verified on production.
+    # crowdsec-db-credentials covers ROTATION only — Reloader does not fire on
+    # creation, so first provisioning is rolled by the crowdsec-db reconciler.
+    secret.reloader.stakater.com/reload: crowdsec-agent-credentials,crowdsec-db-credentials
+    # Rolls the pod when an operator toggles the community blocklist. The
+    # switch is read by /docker_start.sh at STARTUP only, so without this the
+    # ConfigMap would change and the running process would keep the old
+    # setting — applied, not running.
+    configmap.reloader.stakater.com/reload: crowdsec-capi-config
+  labels:
+    app.kubernetes.io/name: crowdsec
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: waf
+spec:
+  # replicas removed — owned by the crowdsec-db reconciler, which scales to 2
+  # ONLY once the LAPI is confirmed to be on Postgres. Flux SSA would otherwise
+  # revert an imperative scale within ~30s (same reason as backend-deployment).
+  #
+  # It must not be a static 2: on SQLite a second replica would open the same
+  # database file, which is the single-writer condition this whole change
+  # exists to escape. The scale is a CONSEQUENCE of the storage backend, never
+  # an assumption about it.
+  strategy:
+    # RollingUpdate is safe now that the durable store is Postgres and the
+    # local volume is scratch. maxUnavailable 0 keeps at least one LAPI
+    # answering the bouncers throughout a rollout, which is the point of R35.
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: crowdsec
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: crowdsec
+        app.kubernetes.io/part-of: hosting-platform
+        app.kubernetes.io/component: waf
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      initContainers:
+        # WHY: without this the LAPI CRASHES ON EVERY START, every time.
+        #
+        # /etc/crowdsec is an emptyDir, so it is empty on every pod start and
+        # the image's entrypoint rsyncs /staging/etc/crowdsec into it. Several
+        # of those files are root-owned and mode 0600 inside the image
+        # (local_api_credentials.yaml, online_api_credentials.yaml,
+        # hub/.index.json, and every hub collection/parser/scenario), and we
+        # run as uid 1000. rsync cannot read them, exits 23, and the entrypoint
+        # exits with it:
+        #
+        #   rsync: [sender] send_files failed to open
+        #     "/staging/etc/crowdsec/hub/.index.json": Permission denied (13)
+        #   rsync error: some files/attrs were not transferred (code 23)
+        #
+        # The container then restarts, finds /etc/crowdsec non-empty (emptyDir
+        # survives a container restart within the pod), skips the copy, and
+        # comes up. So it "works" — via a crash loop of exactly one iteration,
+        # on a PARTIAL config. Observed on every pod on DEV: RESTARTS is always
+        # >= 1, which also means a genuine crash is indistinguishable from the
+        # normal state.
+        #
+        # Two real costs beyond the noise: every LAPI recovery is one extra
+        # crash-and-restart slower, and the hub index never arrives — which is
+        # what the `cscli hub update` postStart hook below is compensating for.
+        #
+        # Running as root here is the point: it is the only way to read
+        # root-owned 0600 files out of the image. It is scoped to a single
+        # copy + chown into an emptyDir, drops all capabilities except the two
+        # the copy needs, and the LAPI itself keeps running as uid 1000.
+        - name: seed-config
+          image: docker.io/crowdsecurity/crowdsec:v1.8.3
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              # No shell variables or $(...) anywhere in this script, on
+              # purpose: it is rendered through Flux postBuild.substituteFrom,
+              # and the escaping rules for $ differ between the two forms.
+              # Nothing here needs one.
+              #
+              # Idempotent via a marker file rather than an emptiness test:
+              # config.yaml is the LAPI's own config and is always present in
+              # a complete seed, so a partial copy left by an interrupted run
+              # is correctly treated as "not seeded" and redone.
+              if [ -f /etc/crowdsec/config.yaml ]; then
+                echo "seed-config: /etc/crowdsec already seeded"
+              else
+                cp -a /staging/etc/crowdsec/. /etc/crowdsec/
+                echo "seed-config: seeded /etc/crowdsec from the image"
+              fi
+              # Unconditional: a partial copy left by an older image would
+              # otherwise stay unreadable to uid 1000 forever.
+              # R35: point the LAPI at Postgres when, and only when, a
+              # COMPLETE set of credentials is mounted. Anything less leaves
+              # the image's SQLite default in place — a cluster that has not
+              # been provisioned is unaffected rather than broken.
+              #
+              # ALL SIX KEYS ARE CHECKED, not just one. Gating on `password`
+              # alone and then reading the rest unconditionally would write a
+              # config with an empty dbname, delete db_path, report success and
+              # leave no SQLite fallback: healthy-looking, non-functional, and
+              # the LAPI is what the Traefik bouncer depends on. That is the
+              # shape, documented above in this same file.
+              #
+              # Values are read with yq's load_str, NOT shell interpolation.
+              # $(cat /db/host) would splice file content into the yq
+              # expression, where a value containing a quote escapes the string
+              # literal and can append arbitrary yq stages — running as uid 0
+              # in this container. load_str keeps the content inside yq, never
+              # passing it through a quoting layer. Verified against a hostile
+              # value on DEV: `p"wd$(id)` round-trips literally.
+              # Alert retention. CrowdSec's LAPI flushes its own alert table;
+              # these are its stock defaults, restated so the bound is OURS and
+              # cannot silently change on an image bump.
+              #
+              # This replaces the `crowdsec-retention` CronJob, removed
+              # after it was found never to have succeeded once in
+              # 29 days on production (`lastSuccessfulTime` empty). Two reasons,
+              # both verified against the real v1.7.8 image:
+              #   * `cscli alerts delete --older-than` — no such flag. The
+              #     command has NO age filter at all.
+              #   * cscli's own help: "can be used only on the same machine
+              #     than the local API", so driving it from a separate Job pod
+              #     over --url could not have worked either.
+              # Its premises had also expired: the DB is no longer a fixed 1GiB
+              # PVC (it is Postgres, set below), and its stated reason for
+              # avoiding this block — that /etc/crowdsec is an emptyDir the
+              # entrypoint populates — does not apply to an init container that
+              # already rewrites config.yaml in place, which is exactly what
+              # the db_config edit below does.
+              #
+              # Runs unconditionally: retention must hold on the SQLite
+              # fallback too, not only once Postgres credentials exist.
+              TMPDIR=/etc/crowdsec yq -i '
+                .db_config.flush.max_age   = "7d" |
+                .db_config.flush.max_items = 5000
+              ' /etc/crowdsec/config.yaml
+              echo "seed-config: alert retention -> max_age 7d / max_items 5000"
+
+              CS_DB_OK=1
+              for f in host port username password dbname sslmode; do
+                [ -s "/db/$f" ] || CS_DB_OK=0
+              done
+              if [ "$CS_DB_OK" = "1" ]; then
+                # TMPDIR is load-bearing: `yq -i` writes a temp file and
+                # renames it, and this container has readOnlyRootFilesystem,
+                # so the default /tmp fails with "read-only file system" and
+                # kills the init container — taking the LAPI with it.
+                # Observed on DEV.
+                TMPDIR=/etc/crowdsec yq -i '
+                  .db_config.type     = "postgresql" |
+                  .db_config.host     = load_str("/db/host") |
+                  .db_config.port     = (load_str("/db/port") | tonumber) |
+                  .db_config.user     = load_str("/db/username") |
+                  .db_config.password = load_str("/db/password") |
+                  .db_config.db_name  = load_str("/db/dbname") |
+                  .db_config.sslmode  = load_str("/db/sslmode") |
+                  del(.db_config.db_path)
+                ' /etc/crowdsec/config.yaml
+                # The file now holds a database password. Never echoed.
+                chmod 600 /etc/crowdsec/config.yaml
+                echo "seed-config: db_config -> postgresql"
+              else
+                echo "seed-config: WARNING db credentials absent or incomplete — falling back to SQLite on an emptyDir; decisions will NOT survive a restart until the crowdsec-db reconciler provisions Postgres"
+              fi
+              chown -R 1000:1000 /etc/crowdsec
+              echo "seed-config: ownership set to 1000:1000"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/crowdsec
+            # optional: true — a cluster without the Secret keeps SQLite.
+            - name: db-credentials
+              mountPath: /db
+              readOnly: true
+      # One replica per server, hard. Soft (ScheduleAnyway) put both replicas
+      # on the first server back after a full-cluster restart, and nothing
+      # moved them. The system-node-affinity component pins it to servers, so
+      # only servers are spread domains: a one-server cluster still runs both
+      # (one domain, skew 0), and a down or cordoned server makes its replica
+      # wait instead of doubling up. platform-api moves a replica that is
+      # doubled up once a server has room (system-pod-placement).
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          # Count only THIS revision's pods: during a rollout the old pods
+          # still match labelSelector, so without this every new pod skews
+          # onto whichever node held none of the old ones (a newly joined,
+          # empty node gets them all).
+          matchLabelKeys:
+            - pod-template-hash
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: crowdsec
+      # Tolerate the "no tenants here" taint (Can host tenant workloads off,
+      # set by Drain tenants): a system workload must still be able to
+      # start on a server whose tenants were drained.
+      tolerations:
+        - key: insula.host/server-only
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: crowdsec
+          # 1.8.0 migrated the LAPI's Postgres schema on start, additively
+          # (bouncers.stream_cursor, a new decisions index); 1.8.1 to 1.8.3
+          # change no schema, so going back within 1.8.x needs nothing.
+          # 1.8.3 moves the Postgres driver to pgx v5 and serves its profiling
+          # pages only on the pod's loopback (127.0.0.1:6092), no longer on
+          # the metrics port.
+          image: docker.io/crowdsecurity/crowdsec:v1.8.3
+          imagePullPolicy: IfNotPresent
+          # DISABLE_ONLINE_API comes from the crowdsec-capi-config ConfigMap
+          # (community blocklist opt-in). `optional: true` is deliberate and
+          # load-bearing: on a cluster upgrading from a release without that
+          # ConfigMap the LAPI must still start. A hard reference here is
+          # precisely what took every hosted site to 403.
+          envFrom:
+            - configMapRef:
+                name: crowdsec-capi-config
+                optional: true
+          env:
+            # SQLite WAL. The image honours USE_WAL:
+            #   if istrue "$USE_WAL"; then conf_set '.db_config.use_wal = true'
+            # and without it the config ships `use_wal: false`, which CrowdSec
+            # itself warns about while inserting the community blocklist:
+            #
+            #   "sqlite is not using WAL mode, LAPI might become unresponsive
+            #    when inserting the community blocklist"
+            #
+            # A community pull inserts 15,000 rows in one transaction (measured
+            # on DEV). In rollback-journal mode readers block for the
+            # duration — and every Traefik bouncer on every node is a reader of
+            # this LAPI, so a stall here is a stall in the ingress decision path.
+            # WAL lets readers proceed while the write commits.
+            #
+            # Storage is SQLite by design (see the header); this makes that
+            # choice behave properly rather than replacing it.
+            - name: USE_WAL
+              value: "true"
+            - name: DISABLE_AGENT
+              # No log acquisition in THIS pod — the crowdsec-agent
+              # DaemonSet does the parsing. Skipping the loop here keeps the
+              # container at ~30MB instead of ~150MB.
+              #
+              # (This comment used to say "we rely on the community blocklist".
+              # That is no longer true by default: CAPI is opt-in, see
+              # capi-config.yaml.)
+              value: "true"
+            - name: LOCAL_API_URL
+              value: "http://127.0.0.1:8080"
+            # The name this pod registers its OWN cscli credentials under.
+            # MUST be unique per pod once there is more than one replica.
+            #
+            # The image defaults it to `localhost` (/docker_start.sh:40) and
+            # then, whenever the on-disk credentials do not already match a
+            # machine of that name, does:
+            #
+            #   cscli machines delete "$CUSTOM_HOSTNAME"
+            #   cscli machines add    "$CUSTOM_HOSTNAME" --auto --force
+            #
+            # (/docker_start.sh:362-369). `--auto` mints a RANDOM password and
+            # writes it to that pod's own local_api_credentials.yaml.
+            #
+            # With SQLite each pod had a private database, so a shared name was
+            # harmless. Sharing one Postgres database makes those two lines a
+            # last-writer-wins race over a single `localhost` row: whichever
+            # replica registers second overwrites the password, and the first
+            # replica's cscli is left holding a stale one. Observed on DEV at
+            # two replicas — one pod answered `cscli lapi status` normally while
+            # the other returned "incorrect Username or Password" for every
+            # command, permanently.
+            #
+            # That is not cosmetic. The backend reaches CrowdSec by exec'ing
+            # cscli in whichever pod the selector returns first, so roughly half
+            # of every WAF read and every ban write would have failed.
+            #
+            # Keying on the pod name gives each replica its own row and removes
+            # the shared mutable name entirely. Rows left behind by replaced
+            # pods are pruned by the crowdsec-db reconciler.
+            - name: CUSTOM_HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            # Registers the log-processing agent's machine. The LAPI entrypoint
+            # runs `cscli machines add "$AGENT_USERNAME" --password ... --force`
+            # whenever both are set, guarded only by DISABLE_LOCAL_API — so it
+            # runs here despite DISABLE_AGENT=true above (verified against the
+            # image's /docker_start.sh,).
+            #
+            # Without this the LAPI knows only `localhost`, and the agent
+            # DaemonSet authenticates as a machine that was never created. The
+            # agent stays up and reports healthy; its alerts simply never
+            # arrive. Same Secret, same values as the agent — the names must
+            # match EXACTLY.
+            #
+            # BOTH ARE `optional: true`, AND THAT IS LOAD-BEARING.
+            #
+            # This Secret is created by host-migration 2026.9.9/0003, which runs
+            # on the platform-ops converger's own timer — NOT in step with the
+            # Flux apply that ships this Deployment. Without `optional` the
+            # kubelet refuses to create the container
+            # (`CreateContainerConfigError: secret ... not found`), the LAPI
+            # never starts, and the Traefik CrowdSec bouncer FAILS CLOSED —
+            # every request to every hosted site returns 403.
+            #
+            # That is exactly what happened on production upgrading to 2026.9.9
+            # total ingress outage caused by a missing credential
+            # for a feature that only pre-registers an agent. Nothing on the
+            # request path needs these values.
+            #
+            # Unset, the image's entrypoint simply skips `cscli machines add`
+            # (it is guarded by `[ "$AGENT_USERNAME" != "" ]`). The LAPI serves
+            # decisions exactly as before; only agent registration waits. The
+            # reloader annotation on this Deployment rolls it once the Secret
+            # appears, so the wait is self-healing.
+            - name: AGENT_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: crowdsec-agent-credentials
+                  key: username
+                  optional: true
+            - name: AGENT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: crowdsec-agent-credentials
+                  key: password
+                  optional: true
+            - name: BOUNCER_KEY_traefik
+              # The bouncer key is mounted from a Secret + referenced
+              # by env so CrowdSec auto-registers the bouncer on
+              # startup. Same key value lives in the Traefik plugin
+              # config (Middleware spec.plugin.crowdsec.crowdsecLapiKey)
+              # — see bootstrap.sh generate_crowdsec_bouncer_key().
+              # Secret data key is `bouncer-key` (NOT `traefik-bouncer-
+              # key`) so the file projection in the Traefik pod at
+              # /var/run/secrets/crowdsec/bouncer-key matches the
+              # Middleware's crowdsecLapiKeyFile path.
+              valueFrom:
+                secretKeyRef:
+                  name: crowdsec-bouncer-key
+                  key: bouncer-key
+          ports:
+            - name: lapi
+              containerPort: 8080
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "128Mi"
+            limits:
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: lapi
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: lapi
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: false
+          lifecycle:
+            postStart:
+              # `cscli capi status` requires /etc/crowdsec/hub/.index.json
+              # which is downloaded by `cscli hub update`. The config
+              # volume is emptyDir (pod-restart-ephemeral), so without
+              # this hook every fresh pod reports CAPI as failed even
+              # though credentials are valid + community blocklist is
+              # enabled. Bug — the platform-api
+              # status panel showed "Community blocklist: disabled
+              # (CAPI auth failed)" until an operator manually ran
+              # `cscli hub update`.
+              #
+              # Retry in-shell because LAPI may not be Ready when the
+              # postStart hook fires; the 3-attempt loop covers the
+              # typical 1-5s startup window. Failure is non-fatal —
+              # the container still starts (LAPI itself doesn't need
+              # the hub index).
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    for i in 1 2 3; do
+                      cscli hub update && break
+                      sleep 2
+                    done
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/crowdsec/data
+            - name: config
+              mountPath: /etc/crowdsec
+      volumes:
+        # SCRATCH, not durable state — and that is only true because the LAPI's
+        # database is Postgres (R35).
+        #
+        # Holds the hub datafiles (GeoLite2-*.mmdb, cloudflare_ip*), which are
+        # re-downloaded on start — exactly why the crowdsec-agent DaemonSet
+        # already uses an emptyDir for this same path — plus, on the SQLite
+        # fallback path, crowdsec.db.
+        #
+        # The RWO PVC was the second blocker to multiple replicas: two pods
+        # cannot mount it, so a RollingUpdate would deadlock against the
+        # running one. An emptyDir is per-pod, so replicas are free.
+        #
+        # CONSEQUENCE, stated plainly: if the credentials Secret is absent the
+        # LAPI falls back to SQLite in this emptyDir and decisions do NOT
+        # survive a restart. The init container warns loudly, the reconciler
+        # provisions Postgres within one 5-minute tick, and the Deployment
+        # stays at ONE replica until it has.
+        - name: data
+          # sizeLimit, like every other emptyDir in this repo (the crowdsec-agent
+          # DaemonSet uses the same 512Mi for the same hub datafiles). emptyDir
+          # draws on the NODE's shared ephemeral storage, so an unbounded one
+          # here — hub datafiles plus, on the SQLite fallback path, crowdsec.db
+          # growing through 15k-row CAPI inserts — turns a WAF problem into
+          # node-wide DiskPressure and evictions for every other workload.
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: config
+          # /etc/crowdsec measures 1.1Mi on DEV (836Ki of it the hub), so this
+          # is ~60x headroom for hub growth while still bounding the volume.
+          emptyDir:
+            sizeLimit: 64Mi
+        # R35 Postgres credentials, written by the crowdsec-db reconciler.
+        # optional: true is load-bearing: the LAPI must still start on a
+        # cluster that has never been provisioned, and the bouncer fails
+        # closed on a LAPI that will not start.
+        - name: db-credentials
+          secret:
+            secretName: crowdsec-db-credentials
+            optional: true
+            defaultMode: 0400
+---
+# RETAINED DELIBERATELY, and no longer mounted (R35).
+#
+# The Deployment now uses an emptyDir for /var/lib/crowdsec/data, so this claim
+# is unused. It is kept rather than deleted because it still holds the SQLite
+# `crowdsec.db` from before the migration, and deleting the declaration would
+# make Flux prune the volume — destroying any operator or static bans an
+# operator had not exported. A migration should not delete the store it
+# migrated away from in the same change.
+#
+# Safe to remove in a later cleanup, once operators have confirmed their bans
+# are in Postgres. `cscli decisions list -o json` against the old file is the
+# recovery path until then.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: crowdsec-data
+  namespace: crowdsec
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: waf
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# PodDisruptionBudget — maxUnavailable 1, now that the LAPI is on Postgres and
+# can run more than one replica (R35). It was minAvailable 0 because Recreate +
+# SQLite single-writer meant the pod HAD to go down during a drain.
+#
+# maxUnavailable, NOT minAvailable, and the difference is not stylistic. The
+# replica count here is dynamic — the crowdsec-db reconciler holds it at 2 on
+# Postgres and 1 on SQLite — while a PDB is static. `minAvailable: 1` against a
+# single replica permits zero voluntary disruptions, so `kubectl drain` (and
+# every node-upgrade tool that honours the Eviction API) hangs on this pod until
+# someone forces it. That would land on every cluster still on SQLite,
+# including any that never converges because a NetworkPolicy is missing —
+# a drain regression shipped by a Postgres change.
+#
+# maxUnavailable: 1 expresses the actual intent at both counts: at two replicas
+# one may go at a time, at one replica the node can still be drained.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: crowdsec
+  namespace: crowdsec
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: waf
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: crowdsec
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: crowdsec
+  namespace: crowdsec
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: waf
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: crowdsec
+  ports:
+    - name: lapi
+      port: 8080
+      targetPort: lapi
+      protocol: TCP

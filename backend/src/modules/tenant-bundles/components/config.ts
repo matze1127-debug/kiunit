@@ -1,0 +1,351 @@
+/**
+ * `config` component capture.
+ *
+ * Per BACKUP_COMPONENT_MODEL.md:
+ *   components/config/db-rows.json.gz — gzipped JSON dump of the
+ *   tenant's rows in the platform DB.
+ *
+ * The dump is a single JSON object with one key per table:
+ *
+ *   {
+ *     "schemaVersion": 1,
+ * "exportedAt": "-01T10:00:00Z",
+ *     "tenantId": "...",
+ *     "tables": {
+ *       "tenants":      [ {...} ],
+ *       "users":        [ {...}, {...} ],
+ *       "domains":      [ {...} ],
+ *       …
+ *     }
+ *   }
+ *
+ * Tables included are the tenant's *user-configurable* state — not
+ * audit/log/billing tables (those belong to the platform, not the
+ * tenant) and not ephemeral runtime state (proxy state, refresh tokens,
+ * sftp audit log).
+ *
+ * Encryption: the config component is **not** encrypted. It contains no
+ * secrets (TLS keys live in the `secrets` component). Tenants who want
+ * end-to-end encryption can set `exportMode=data_export` which wraps
+ * the entire bundle (orchestrator-level concern, not config-level).
+ */
+
+import { gzip } from 'node:zlib';
+import { promisify } from 'node:util';
+import { Readable } from 'node:stream';
+import { sql } from 'drizzle-orm';
+import type { Database } from '../../../db/index.js';
+import * as schema from '../../../db/schema.js';
+import type { BackupStore, BundleHandle } from '../bundle-store.js';
+
+const gzipAsync = promisify(gzip);
+
+export const CONFIG_DUMP_SCHEMA_VERSION = 1 as const;
+
+/**
+ * Tables included in a tenant config dump. Order matters for restore —
+ * parents (tenants, users, domains) before children (deployments,
+ * mailboxes, ingressRoutes).
+ *
+ * Excluded on purpose:
+ *   - usageMetrics, subscriptionBillingCycles, refreshTokens,
+ *     wafLogs, sftpAuditLog — audit/billing/runtime, owned by the platform.
+ *   - storageOperations, storageSnapshots, provisioningTasks — runtime
+ *     state, regenerated on restore.
+ *   - tenantOauth2ProxyState, tenantMeshProxyState — runtime proxy state.
+ *   - backupJobs, backupComponents, backups, tenantBackupSchedules —
+ *     metadata about backups, not part of the backed-up state.
+ *   - imapSyncJobs — point-in-time job records.
+ */
+export const CONFIG_DUMP_TABLES = [
+  'tenants',
+  'users',
+  'domains',
+  'emailDomains',
+  // Must follow `emailDomains` — FK email_domain_id → email_domains.id. The
+  // kept DKIM key copies, still encrypted under PLATFORM_ENCRYPTION_KEY: a
+  // same-cluster restore puts the domain's own keys back into the mail server
+  // (email-dkim/restore.ts), so its published DKIM records keep verifying.
+  'emailDkimPrivateKeys',
+  'mailboxes',
+  'emailAliases',
+  // Must follow `mailboxes` — FK mailbox_id → mailboxes.id.
+  'mailboxAliases',
+  'mailSubmitCredentials',
+  'sshKeys',
+  'sftpUsers',
+  'deployments',
+  // Must follow `deployments` — FK deployment_id → deployments.id. Carries the
+  // envelope-encrypted registry PAT so a same-cluster re-create can redeploy a
+  // private-image workload (the cipher decrypts under the same platform key).
+  'customDeploymentImageCredentials',
+  'sslCertificates',
+  'cronJobs',
+  'resourceQuotas',
+  'tenantOidcProviders',
+  // Must follow `tenantOidcProviders` — FK provider_id → tenant_oidc_providers.id
+  // (restored in this order inside one transaction; the FK is not deferrable).
+  'ingressAuthConfigs',
+  'tenantMtlsProviders',
+  'tenantZitiProviders',
+  'tenantZrokAccounts',
+  'tenantCertificates',
+] as const;
+
+/**
+ * Tables with a direct FK to `tenants.id` that are intentionally
+ * EXCLUDED from the config dump. Each entry must carry a reason.
+ *
+ * The schema-audit script (`scripts/ci-tenant-bundles-schema-audit.sh`)
+ * fails the build if any new tenant-FK'd table is added to the schema
+ * without also being in `CONFIG_DUMP_TABLES` or in this exclusion
+ * list — preventing the silent-drop bug where a new tenant table
+ * stops being backed up because nobody updated this file.
+ *
+ * Adding to this list is fine; just include the rationale.
+ */
+export const CONFIG_DUMP_EXCLUDED_CLIENT_FK_TABLES: ReadonlyMap<string, string> = new Map([
+  // Audit / billing / metric — owned by the platform, not the tenant.
+  ['usageMetrics', 'platform-owned metric, regenerated server-side'],
+  ['databaseBackupStatus', 'derived from backup_jobs, rewritten by the next bundle; restoring it would replay stale verdicts'],
+  ['subscriptionBillingCycles', 'platform-owned billing record, never restored'],
+  ['wafLogs', 'audit log, owned by platform'],
+  ['sftpAuditLog', 'audit log, owned by platform'],
+  // Auth / token state — short-lived, never restored.
+  ['refreshTokens', 'short-lived auth state; restored users will get new tokens on login'],
+  // Backup metadata — must not be in the bundle (would create a recursion).
+  ['backupJobs', 'backup metadata; including this in a bundle would recurse'],
+  ['tenantBackupSchedules', 'metadata about backup schedules; restored tenant gets a fresh schedule'],
+  // Runtime / orchestration state — regenerated by the platform on restore.
+  ['provisioningTasks', 'runtime provisioning state, regenerated on restore'],
+  ['storageOperations', 'in-flight storage op state, never relevant post-restore'],
+  ['storageSnapshots', 'snapshot metadata; the snapshots themselves are reaped on retention'],
+  ['imapSyncJobs', 'point-in-time job state, not part of the restored tenant'],
+  ['tenantMeshProxyState', 'runtime proxy state, regenerated on restore'],
+  ['tenantOauth2ProxyState', 'runtime proxy state, regenerated on restore'],
+  // Tenant-backup-restore cart metadata — restoring carts from a
+  // bundle would recursively re-apply old restore items; the cart
+  // is operator-issued state that doesn't roundtrip with tenant data.
+  ['restoreJobs', 'restore cart metadata; out of band of tenant data'],
+  // Private worker tunnel state — issuer creds + agent registration
+  // are platform-managed; restoring a workers row resurrects stale
+  // tunnel state that the issuer no longer trusts.
+  ['privateWorkers', 'tunnel agent registration state; re-issued on restore'],
+  // Tenant-backup v2 (ADR-047, migration 0093) orchestrator state.
+  // Both tables are platform-owned operator state — they encode the
+  // restic repo URI + last-snapshot id + per-mailbox JMAP state token
+  // as of the source region. Restoring them into a bundle would point
+  // a fresh tenant at a stranger's repo; restore-side code reseeds
+  // them on next backup.
+  ['tenantResticRepoState', 'restic per-tenant repo state, regenerated on next backup (ADR-047)'],
+  ['tenantJmapState', 'per-mailbox JMAP state-token cache, regenerated on next mail capture (ADR-047)'],
+]);
+
+type ConfigDumpTable = typeof CONFIG_DUMP_TABLES[number];
+
+interface ConfigDumpV1 {
+  schemaVersion: typeof CONFIG_DUMP_SCHEMA_VERSION;
+  exportedAt: string;
+  tenantId: string;
+  tables: Record<string, unknown[]>;
+}
+
+/**
+ * Build the JSON payload for the config component.
+ *
+ * Pure function — accepts a Drizzle DB handle and a tenantId, returns
+ * the JSON object that would be gzipped to disk.
+ *
+ * Visible for testing. Production callers should use
+ * {@link captureConfigComponent}.
+ */
+export async function buildConfigDump(
+  db: Database,
+  tenantId: string,
+): Promise<ConfigDumpV1> {
+  const tables: Record<string, unknown[]> = {};
+  for (const tableName of CONFIG_DUMP_TABLES) {
+    const t = (schema as unknown as Record<ConfigDumpTable, unknown>)[tableName];
+    if (!t || typeof t !== 'object') continue;
+    const rows = await selectTenantRows(db, tableName, tenantId);
+    tables[tableName] = rows;
+  }
+  return {
+    schemaVersion: CONFIG_DUMP_SCHEMA_VERSION,
+    exportedAt: new Date().toISOString(),
+    tenantId,
+    tables,
+  };
+}
+
+/**
+ * Per-table SELECT helper. Most tables have a direct `tenant_id`
+ * column. Two exceptions audited against the live schema:
+ *
+ *   - users: tenant_id (a tenant owns 1..N users; sub-users included)
+ *   - ingress_auth_configs: NO tenant_id column. Joined through
+ *     ingress_routes → domains → tenants.
+ *
+ * Mailboxes / email_aliases also have a direct tenant_id column —
+ * earlier dev assumed they only joined through email_domains, but
+ * the platform writes tenant_id directly on every row.
+ *
+ * Raw SQL via drizzle's sql template keeps this format-agnostic
+ * (restore code re-parses the JSON dump, doesn't import the schema).
+ */
+async function selectTenantRows(
+  db: Database,
+  tableName: ConfigDumpTable,
+  tenantId: string,
+): Promise<unknown[]> {
+  const rawDb = db as unknown as { execute: (q: ReturnType<typeof sql>) => Promise<{ rows: unknown[] }> };
+  switch (tableName) {
+    case 'tenants': {
+      const r = await rawDb.execute(sql`SELECT * FROM tenants WHERE id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'users': {
+      // The platform's user ↔ tenant relationship is users.tenant_id
+      // → tenants.id (a tenant owns 1..N users — owner + sub-users).
+      // Earlier dev code had this inverted (`tenants.user_id`) and
+      // wedged the config component capture on every bundle until E2E
+      // hit it; fixed here.
+      const r = await rawDb.execute(sql`SELECT * FROM users WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'emailAliases': {
+      // email_aliases has a direct tenant_id column.
+      const r = await rawDb.execute(sql`SELECT * FROM email_aliases WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'mailboxAliases': {
+      // mailbox_aliases has a direct tenant_id column.
+      const r = await rawDb.execute(sql`SELECT * FROM mailbox_aliases WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'mailboxes': {
+      // mailboxes has a direct tenant_id column.
+      const r = await rawDb.execute(sql`SELECT * FROM mailboxes WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'mailSubmitCredentials': {
+      const r = await rawDb.execute(sql`SELECT * FROM mail_submit_credentials WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'ingressAuthConfigs': {
+      // ingress_auth_configs has no direct tenant_id — chain through
+      // ingress_routes → domains → tenant. Audited.
+      const r = await rawDb.execute(sql`
+        SELECT iac.* FROM ingress_auth_configs iac
+        JOIN ingress_routes ir ON ir.id = iac.ingress_route_id
+        JOIN domains d ON d.id = ir.domain_id
+        WHERE d.tenant_id = ${tenantId}
+      `);
+      return r.rows;
+    }
+    case 'sftpUsers': {
+      const r = await rawDb.execute(sql`SELECT * FROM sftp_users WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'sshKeys': {
+      const r = await rawDb.execute(sql`SELECT * FROM ssh_keys WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'cronJobs': {
+      const r = await rawDb.execute(sql`SELECT * FROM cron_jobs WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'resourceQuotas': {
+      const r = await rawDb.execute(sql`SELECT * FROM resource_quotas WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'sslCertificates': {
+      const r = await rawDb.execute(sql`SELECT * FROM ssl_certificates WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'deployments': {
+      const r = await rawDb.execute(sql`SELECT * FROM deployments WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'customDeploymentImageCredentials': {
+      // No direct tenant_id — chain through the parent deployment. Grandchild
+      // (tenant → deployment → credential), which is why the tenant-FK schema
+      // audit didn't force it into this list; captured explicitly here.
+      const r = await rawDb.execute(sql`
+        SELECT c.* FROM custom_deployment_image_credentials c
+        JOIN deployments d ON d.id = c.deployment_id
+        WHERE d.tenant_id = ${tenantId}
+      `);
+      return r.rows;
+    }
+    case 'domains': {
+      const r = await rawDb.execute(sql`SELECT * FROM domains WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'emailDomains': {
+      const r = await rawDb.execute(sql`SELECT * FROM email_domains WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'emailDkimPrivateKeys': {
+      // No direct tenant_id — chain through the email domain (grandchild,
+      // like customDeploymentImageCredentials).
+      const r = await rawDb.execute(sql`
+        SELECT k.* FROM email_dkim_private_keys k
+        JOIN email_domains e ON e.id = k.email_domain_id
+        WHERE e.tenant_id = ${tenantId}
+      `);
+      return r.rows;
+    }
+    case 'tenantOidcProviders': {
+      const r = await rawDb.execute(sql`SELECT * FROM tenant_oidc_providers WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'tenantMtlsProviders': {
+      const r = await rawDb.execute(sql`SELECT * FROM tenant_mtls_providers WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'tenantZitiProviders': {
+      const r = await rawDb.execute(sql`SELECT * FROM tenant_ziti_providers WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'tenantZrokAccounts': {
+      const r = await rawDb.execute(sql`SELECT * FROM tenant_zrok_accounts WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+    case 'tenantCertificates': {
+      const r = await rawDb.execute(sql`SELECT * FROM tenant_certificates WHERE tenant_id = ${tenantId}`);
+      return r.rows;
+    }
+  }
+  // Unreachable for known tables.
+  return [];
+}
+
+export interface ConfigComponentResult {
+  readonly sizeBytes: number;
+  readonly rowCount: number;
+}
+
+/**
+ * Capture the `config` component.
+ *
+ * Builds the dump in-process (small, fast — no Job needed) and writes
+ * it to the BackupStore via `writeComponent`. Works uniformly for
+ * hostpath / S3 / SSH backends.
+ */
+export async function captureConfigComponent(opts: {
+  readonly db: Database;
+  readonly tenantId: string;
+  readonly store: BackupStore;
+  readonly handle: BundleHandle;
+}): Promise<ConfigComponentResult> {
+  const dump = await buildConfigDump(opts.db, opts.tenantId);
+  const totalRows = Object.values(dump.tables).reduce((acc, rows) => acc + rows.length, 0);
+  const json = JSON.stringify(dump);
+  const gz = await gzipAsync(Buffer.from(json, 'utf8'));
+  const stream = Readable.from(gz);
+  const ref = await opts.store.writeComponent(opts.handle, 'config', 'db-rows.json.gz', stream, {
+    contentType: 'application/gzip',
+  });
+  return { sizeBytes: ref.sizeBytes, rowCount: totalRows };
+}

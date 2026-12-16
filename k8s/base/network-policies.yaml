@@ -1,0 +1,536 @@
+# Default deny all ingress in hosting namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: hosting
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+# Allow ingress from NGINX Ingress Controller to hosting pods
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-controller
+  namespace: hosting
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+---
+# Allow platform namespace to access hosting namespace (for management API)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-platform-to-hosting
+  namespace: hosting
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform
+---
+# Allow monitoring namespace to scrape hosting pods
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring-scrape
+  namespace: hosting
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090
+---
+# Platform namespace: default deny + allow ingress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+# Allow ingress controller to reach platform API, admin panel, and tenant panel
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-to-platform
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        # platform-suspended / platform-bandwidth-exceeded are the placeholder
+        # pages Traefik serves for a suspended or over-quota tenant (and the
+        # tunnel anchor catch-all backend). They were omitted while
+        # default-deny-ingress selects EVERY pod in this namespace, so Traefik
+        # could not reach them at all: requests hung until Traefik timed out
+        # (504) or the client gave up (499). Nothing looked wrong because the
+        # readiness probe comes from the kubelet ON THE NODE, which this
+        # policy does not filter — only pod-to-pod traffic was denied.
+        values:
+          - "platform-api"
+          - "admin-panel"
+          - "tenant-panel"
+          - "oauth2-proxy"
+          # Per-panel oauth2-proxy pods created by platform-api
+          # (backend/src/modules/oidc/panel-proxy.ts) — Traefik reaches :4180.
+          - "oauth2-proxy-panel"
+          - "dex"
+          - "platform-suspended"
+          - "platform-bandwidth-exceeded"
+  policyTypes:
+    - Ingress
+  ingress:
+    # platform-api :3000 — Traefik ONLY.
+    #
+    # Traefik runs as a DaemonSet with hostPort (NOT hostNetwork), so the
+    # source IP the destination pod sees IS the Traefik pod's pod-network IP;
+    # the `traefik` namespaceSelector reliably matches it (Calico preserves the
+    # inner pod source IP across the VXLAN overlay, cross-node included). The
+    # broad `10.42.0.0/16` ipBlock that used to sit here ALSO matched every
+    # other pod in the cluster, so any tenant workload pod could reach
+    # platform-api:3000 — including the `/api/v1/internal/*` endpoints, which are
+    # then gated only by the X-Internal-Auth secret (F4). Intra-platform callers
+    # (panels → api) are allowed by `allow-platform-internal`; tenant
+    # backup/restore Jobs by `allow-backup-files-jobs-to-platform-api`. So :3000
+    # does not need the pod-CIDR fallback.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - protocol: TCP
+          port: 3000  # platform-api
+    # Panels / oauth2-proxy / dex — non-sensitive HTTP front ends. Keep the
+    # permissive pod-CIDR fallback for cross-node VXLAN re-source robustness;
+    # reaching these from a tenant pod yields nothing (static SPA / OIDC issuer).
+    - from:
+        - ipBlock:
+            cidr: 10.42.0.0/16
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - protocol: TCP
+          port: 80    # admin-panel / tenant-panel / suspended / bandwidth-exceeded
+        - protocol: TCP
+          port: 4180  # oauth2-proxy
+        - protocol: TCP
+          port: 5556  # dex (OIDC issuer behind dex.<base> Ingress)
+---
+# Allow intra-platform-namespace traffic to the data-plane + API pods.
+# Without this, platform-api can't reach postgres/redis (all DB/cache
+# operations time out) and the panels' nginx reverse-proxies can't
+# reach platform-api:3000 (all /api/v1/* requests 499).
+# Narrowly scoped: named sources → named target ports.
+# CrowdSec LAPI -> platform Postgres (R35).
+#
+# Needed only once the LAPI's db_config points at Postgres; harmless before
+# then. BOTH sides must allow it and that is easy to get half-right: the
+# crowdsec namespace's own egress rule was added first and the connection still
+# hung, because `default-deny-ingress` in THIS namespace drops it. Verified on
+# DEV — DNS resolved, TCP to:5432 timed out with egress alone.
+#
+# Scoped to the crowdsec namespace and the postgres pods only, mirroring
+# allow-mail-to-postgres.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-crowdsec-to-postgres
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    # namespaceSelector AND podSelector in ONE `from` element — the pair is
+    # ANDed, so this admits the LAPI pod and nothing else. Namespace-only
+    # scoping would also admit the retention CronJob and any future or
+    # compromised pod placed in the crowdsec namespace, which is the namespace
+    # closest to attacker-influenced input in the platform.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: crowdsec
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: crowdsec
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-platform-internal
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: ["postgres", "redis", "dex", "platform-api"]
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: ["platform-api", "admin-panel", "tenant-panel", "oauth2-proxy", "dex"]
+        # DR backup CronJob pods (cluster-state-backup, secrets-backup)
+        # carry the component label so they can reach
+        # postgres without being in the main app allow-list. Without this
+        # rule, pg_dump stalls at TCP connect on 5432 because default-
+        # deny-ingress blocks the CronJob-owned pod. Caught during the
+        # drill — pg-backup had been silently failing for 45h+.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: dr-backup
+        # PITR restore Job pods reach postgres for their DB-backed lock via
+        # this component label — NOT via `app: platform-api`. Carrying the
+        # `app: platform-api` label would add the Job pod to the platform-api
+        # Service endpoints, so ~50% of live API traffic round-robins to a pod
+        # that doesn't serve :3000 → 502s (and the Job lingers, making it
+        # permanent). during a full-suite postgres-pitr run.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: pitr-job
+        # version-poller CronJob pods (`app: version-poller`) write the
+        # newest verified release to platform_settings.available_version.
+        # They were NOT in any allow-list, so every run timed out at TCP
+        # connect on 5432 — the poller could never persist a result and the
+        # admin "Updates" surface never showed a new release. (Second half
+        # of the version-poller being dead since PR #171; the first was the
+        # non-numeric-runAsUser CreateContainerConfigError. Found.)
+        # It is `app: version-poller`, NOT `app: platform-api`, so it never
+        # joins the platform-api Service endpoints (the pitr-job lesson).
+        - podSelector:
+            matchLabels:
+              app: version-poller
+      ports:
+        - protocol: TCP
+          port: 5432  # postgres
+        - protocol: TCP
+          port: 6379  # redis
+        - protocol: TCP
+          port: 5556  # dex (OIDC discovery inside cluster)
+        - protocol: TCP
+          port: 3000  # platform-api (admin/tenant-panel nginx → backend)
+---
+# Allow CNPG operator (cnpg-system ns) → postgres instance pods.
+#
+# CNPG's reconciler probes each instance at https://<podIP>:8000/pg/status
+# every ~12s to extract role/ready state. Without this rule, default-
+# deny-ingress sinks the probe → cluster stays in
+# "Instance Status Extraction Error" → operator never reconciles
+# spec.instances bumps, so Apply HA can't actually scale postgres
+# from 1 → 3 instances.
+#
+# Observed live: spec.instances=3 ignored, only postgres-1
+# ever existed; PDB event "NoPods" because operator couldn't tell
+# whether existing instances were ready before creating new ones.
+# 9187 is the metrics-exporter sidecar (PodMonitor scrape source);
+# 5432 is replication for streaming standbys to follow the primary;
+# instances also reach each other on 8000 for the isolation check.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-cnpg-operator-to-postgres
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  # matchExpressions Exists so the policy applies to pods of ANY
+  # cnpg-managed cluster in this namespace — not just the source
+  # `postgres` cluster. Required by snapshot-only PITR: the
+  # auto-promote orchestrator briefly runs a temp cluster
+  # `postgres-pitr-<ts>` whose pods carry a different
+  # cnpg.io/cluster label. Without Exists, the CNPG operator can't
+  # reach the temp cluster's instance-manager status endpoint
+  # (port 8000) and the cluster sits at "Instance Status Extraction
+  # Error: HTTP communication issue" forever.
+  podSelector:
+    matchExpressions:
+      - key: cnpg.io/cluster
+        operator: Exists
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+      ports:
+        - protocol: TCP
+          port: 8000   # instance manager status (HTTPS)
+        - protocol: TCP
+          port: 9187   # postgres-exporter metrics
+    # vmsingle (monitoring ns) scrapes the postgres-exporter directly
+    # on 9187 (ADR-051 — PodMonitor CRD intentionally unused, no
+    # prometheus-operator). Scoped to 9187 ONLY: the instance-manager
+    # status port 8000 is open to the operator and to the instances
+    # themselves (below), never to other namespaces.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9187   # postgres-exporter metrics (vmsingle scrape)
+    # Instance → instance. Both peer rule sides use Exists so any
+    # cnpg-managed pod can reach any other cnpg-managed pod in this
+    # namespace (covers temp PITR clusters too).
+    # 5432: standby instances stream from the primary.
+    # 8000: the primary's liveness probe. When the primary cannot reach
+    # the API server, its isolation check GETs /failsafe on every
+    # instance and the probe fails unless all of them answer (CNPG
+    # probes/pinger.go). Without this port the check could never pass:
+    # every primary logged "Instance connectivity error" on each probe,
+    # and an API outage of three probes (CNPG's default threshold; 30 s
+    # at the period in database.yaml) restarted the primary even with
+    # every replica reachable. The endpoints that act (backup,
+    # pg_controldata, partial WAL archive, binary update) still need the
+    # operator's client certificate; a peer reaches only the
+    # unauthenticated ones: status, the health/readiness/startup probes
+    # and /failsafe.
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: cnpg.io/cluster
+                operator: Exists
+      ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 8000
+---
+# Allow Traefik → cm-acme-http-solver pods on port 8089.
+#
+# cert-manager dynamically creates short-lived solver pods (and a
+# matching IngressRoute via the Ingress shim) for each HTTP-01 challenge.
+# Without this rule, default-deny-ingress sinks the LE validator's HTTP
+# request and every challenge stalls / fails with 504.
+#
+# Same ipBlock+namespaceSelector pattern as allow-ingress-to-platform
+# above — covers both the direct Traefik pod path and any Calico vxlan
+# re-source rewrite on cross-node tunneled traffic.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-to-acme-solver
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  podSelector:
+    matchLabels:
+      acme.cert-manager.io/http01-solver: "true"
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 10.42.0.0/16
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - protocol: TCP
+          port: 8089
+
+---
+# Allow backups-v2 files-component Jobs (running in tenant
+# namespaces) to POST archive + tree uploads to platform-api over
+# HTTP. Without this rule the existing allow-ingress-to-platform
+# blocks the connection — it only permits Traefik + same-ns
+# pods. Scoped by Pod label, not namespace, so it applies to every
+# `tenant-<id>` namespace without enumeration.
+#
+# The orchestrator labels every files-component Job with
+# platform.io/component: backup-files (see backups-v2/components/files.ts).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-backup-files-jobs-to-platform-api
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  # Allow tenant + mail-namespace Jobs to reach platform-api for the
+  # internal upload (capture) and download (restore) endpoints. The
+  # endpoints are HMAC-token-protected; this NP is the L3/L4 boundary
+  # so a malicious-but-authenticated pod cannot reach platform-api at
+  # all unless it's running in a namespace the platform manages AND
+  # carries a backup-files / restore-files / bundle-import component label.
+  #
+  # Without the namespaceSelector scope, ANY pod cluster-wide could
+  # set those labels and reach the unauthenticated endpoints (the
+  # HMAC defends each request, but defense-in-depth is cheap).
+  podSelector:
+    matchLabels:
+      app: platform-api
+  policyTypes:
+    - Ingress
+  ingress:
+    # Tenant namespaces (provisioned by k8s-provisioner with
+    # `platform: k8s-hosting` label) running backup, restore or
+    # bundle-import Jobs.
+    #
+    # `bundle-import` (ADR-063) uploads the config/secrets artifacts of an
+    # imported bundle through the same HMAC-token-gated internal endpoint a
+    # capture Job uses. The tenant-side EGRESS policy allowing it is not
+    # enough on its own: this is the ingress half, and without it the Job's
+    # restic units all succeed (the shim is a different rule) and only the
+    # object upload fails -- which reads as a storage problem rather than a
+    # network one. Verified on DEV: shim reachable, platform-api timing out.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              platform: k8s-hosting
+          podSelector:
+            matchExpressions:
+              - key: platform.io/component
+                operator: In
+                values: [backup-files, restore-files, bundle-import]
+      ports:
+        - protocol: TCP
+          port: 3000
+    # Mail namespace (Stalwart) running mailbox backup or restore Jobs.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mail
+          podSelector:
+            matchExpressions:
+              - key: platform.io/component
+                operator: In
+                values: [backup-files, restore-files]
+      ports:
+        - protocol: TCP
+          port: 3000
+    # Mail-namespace platform reporters: the stalwart-snapshot Jobs POST
+    # run stats to /api/v1/internal/mail/snapshot-last-run and the
+    # standby-replicate DaemonSet POSTs to
+    # /api/v1/internal/mail/standby-replicate-report and, during a first
+    # copy, …/standby-replicate-progress (all bearer-gated
+    # by PLATFORM_INTERNAL_SECRET). The mail-side EGRESS for these was
+    # opened long ago, but no platform-side ingress ever admitted them:
+    # uploads worked while every stats report died with curl 000, so the
+    # mail backups page showed 0 snapshots / 0 B forever.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mail
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: [stalwart-snapshot, mail-stack-standby-replicate]
+      ports:
+        - protocol: TCP
+          port: 3000
+
+# Stalwart -> platform-api webhook ingest (R6 PR 2). The mail server
+# POSTs telemetry batches to /api/v1/internal/mail/events; each request
+# is HMAC-signed (X-Signature, key derived from
+# PLATFORM_INTERNAL_SECRET), this policy is the L3/L4 boundary so only
+# the stalwart pod — not arbitrary mail-ns or tenant pods — can reach
+# :3000. The egress half already exists in
+# k8s/base/stalwart-mail/stalwart/networkpolicy.yaml (platform-api:3000,
+# added for the data-expectation guard).
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-stalwart-webhook-to-platform-api
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: platform-api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mail
+          podSelector:
+            matchLabels:
+              app: stalwart-mail
+      ports:
+        - protocol: TCP
+          port: 3000
+
+# vmsingle (monitoring ns) scrapes platform-api's Prometheus
+# exposition on :9090 (ADR-051 phase 2). A dedicated policy + port so
+# the F4 hardening on :3000 (traefik-ns only) is never widened — the
+# metrics listener is a separate in-process http server with no auth
+# stack and MUST stay unreachable from tenant pods.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring-to-platform-api-metrics
+  namespace: platform
+  labels:
+    app.kubernetes.io/part-of: hosting-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: platform-api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090

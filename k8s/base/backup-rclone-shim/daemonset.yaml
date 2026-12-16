@@ -1,0 +1,312 @@
+# backup-rclone-shim — universal backup mediator DaemonSet.
+#
+# One pod per node. Mounts:
+#   - ConfigMap backup-rclone-shim-config (rclone.conf, buckets.txt,
+#     launcher.sh) — populated by platform-api R-X4 renderer
+#   - Secret platform/backup-target-key — Tier-1 secret, drives all
+#     backup encryption (rclone crypt + restic + shim S3 creds via HKDF)
+#
+# Clients hit Service backup-rclone-shim.platform.svc.cluster.local:443
+# (see service.yaml) — internalTrafficPolicy: Local ensures every
+# request stays on-node.
+#
+# Resource sizing validated by the R-X14 benchmark (≥80% of round-5
+# eval baseline). Eval peaked at 671 MiB RSS under 16× CIFS concurrency;
+# the 1 GiB limit gives headroom. The 64 MiB request matches the
+# observed steady-state.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: backup-rclone-shim
+  namespace: platform
+  labels:
+    app: backup-rclone-shim
+    app.kubernetes.io/part-of: hosting-platform
+    app.kubernetes.io/component: backup
+spec:
+  selector:
+    matchLabels:
+      app: backup-rclone-shim
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # One pod at a time. On a small cluster (3 control-plane nodes) a
+      # rolling restart walks node-by-node, ≤ ~30s per pod. maxSurge is
+      # left at its default 0 — this DaemonSet does NOT use hostPorts, so
+      # a surge replica would not collide, but there is no benefit to
+      # surging an idle backup mediator either.
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: backup-rclone-shim
+        app.kubernetes.io/part-of: hosting-platform
+      # NB: the pod-template `insula.host/config-hash` + `insula.host/input-hash`
+      # annotations are owned EXCLUSIVELY by the platform-api R-X4 reconciler
+      # (backend/src/modules/backup-rclone-shim/reconciler.ts), which
+      # merge-patches them when the rendered ConfigMap / backup-target-key
+      # changes — the annotation bump is what drives the rolling restart.
+      #
+      # DO NOT add a literal `config-hash` annotation here. A fixed value in
+      # git is one that Flux (kustomize-controller, SSA) will perpetually
+      # re-assert against the reconciler's live hash — the two managers then
+      # ping-pong on the same field, bumping the DaemonSet generation on every
+      # flip and rolling the pods forever (observed: gen 1000+ in 24h, idle
+      # shim never reaching Ready). Leaving the annotation absent from git lets
+      # the reconciler be the sole owner; Flux owns the rest of the template.
+    spec:
+      serviceAccountName: backup-rclone-shim
+      automountServiceAccountToken: false
+
+      # priority + tolerations: this is a critical-path component
+      # (every backup goes through it). Schedule on every node,
+      # including control-plane.
+      priorityClassName: system-node-critical
+      tolerations:
+        - operator: Exists
+
+      # No hostNetwork — the shim talks ONLY to the cluster-internal
+      # Service. internalTrafficPolicy: Local handles the on-node
+      # routing without needing host net.
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+
+      # Pod-level security context — R-X19 (rclone-serve-s3 unified):
+      # back to fully unprivileged. NO kernel mounts (rclone uses native
+      # userspace SFTP/SMB/S3 clients). NO CAP_SYS_ADMIN. NO /dev/fuse.
+      # Drop ALL capabilities. runAsUser:65534 (nobody).
+      #
+      # Pod-level seccomp = RuntimeDefault. Container-level seccomp is
+      # also set explicitly so a future sidecar can't accidentally widen
+      # this container's syscall surface.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: shim
+          # Pinned by digest in Flux. The CI workflow at
+          # .github/workflows/ci-backup-rclone.yml publishes new
+          # tags on push to main; Flux image-policy controller
+          # bumps this line.
+          image: ghcr.io/insulahq/insula/backup-rclone:latest # {"$imagepolicy": "flux-system:backup-rclone"}
+          imagePullPolicy: IfNotPresent
+
+          # The image's ENTRYPOINT is tini; we exec the launcher
+          # script that wraps `rclone serve s3` with the bucket args
+          # read from the ConfigMap. See configmap-placeholder.yaml.
+          command: ["/sbin/tini", "--", "/bin/sh", "/etc/rclone-static/launcher.sh"]
+
+          ports:
+            - name: s3
+              containerPort: 9000
+              protocol: TCP
+
+          env:
+            # rclone respects HOME for default config lookup; force to
+            # a tmpfs-writeable path so the read-only rootfs doesn't
+            # confuse it.
+            - name: HOME
+              value: /tmp
+            # R-X19 memory tuning per bench:
+            # GOGC=20 + GOMEMLIMIT=200MiB → v3-tuned config that holds
+            # avg RSS at ~133 MB for S3, ~106 MB for SFTP. The peaks
+            # may temporarily exceed GOMEMLIMIT (it's a soft cap; Go
+            # triggers more GC but doesn't OOM). Pod's memory limit
+            # below is the hard ceiling at 1Gi.
+            - name: GOGC
+              value: "20"
+            - name: GOMEMLIMIT
+              value: "200MiB"
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+
+          # BACKUP_TARGET_KEY is consumed via env vars rendered into
+          # rclone.conf by R-X4 (HKDF derives the local S3
+          # access/secret + crypt password). The Secret is NOT mounted
+          # directly into the pod — the renderer reads it, derives
+          # the values, and writes them into the ConfigMap's
+          # rclone.conf alongside the per-class crypt password.
+          #
+          # No envFrom: the only secrets touched at runtime are
+          # already in the rendered rclone.conf (which itself lives
+          # in tmpfs via the ConfigMap mount and never on disk).
+
+          # Resource sizing from BACKUP_ARCHITECTURE_RFC §13a, refined
+          # against the R-X14 benchmark.
+          resources:
+            requests:
+              cpu: 200m
+              memory: 64Mi
+            limits:
+              # No CPU limit: a bursty rclone shim that
+              # requests only 200m. The old 1000m limit × 4 nodes pinned
+              # half the platform limits.cpu quota and wedged rollouts.
+              memory: 1Gi
+
+          # Container security context — R-X19 fully unprivileged.
+          # Drop ALL caps. No setuid binaries. ReadOnly root.
+          # seccomp=RuntimeDefault pinned at container level so future
+          # sidecars can't widen this container's syscall surface.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+
+          volumeMounts:
+            # R-X4-followup: three separate mounts so the rendered
+            # rclone.conf (credentials) lives in a Secret, not the
+            # ConfigMap. launcher.sh reads
+            #   CONFIG=/etc/rclone-credentials/rclone.conf
+            #   BUCKETS_FILE=/etc/rclone-static/buckets.txt
+            - name: rclone-static
+              mountPath: /etc/rclone-static
+              readOnly: true
+            - name: rclone-credentials
+              mountPath: /etc/rclone-credentials
+              readOnly: true
+            - name: rclone-ssh-keys
+              mountPath: /etc/rclone/ssh-keys
+              readOnly: true
+            - name: scratch
+              mountPath: /tmp
+            - name: scratch
+              mountPath: /var/run/backup-rclone
+              subPath: rclone-run
+            # R-X19: writable VFS cache directory for rclone serve s3
+            # with --vfs-cache-mode writes (SFTP / CIFS / Local
+            # backends). Disk-backed (not tmpfs) — multipart parts in
+            # flight can total GiBs. emptyDir resets on pod restart →
+            # in-flight multiparts are aborted, clients retry.
+            # 4Gi cap matches realistic largest-single-object workload
+            # (postgres base-backup of a multi-GB cluster).
+            - name: rclone-cache
+              mountPath: /var/cache/rclone-shim
+            # R-X19: Local-PVC mount point. Reconciler injects a
+            # persistentVolumeClaim volume here when the bound target
+            # is `storage_type=local`. Empty otherwise (the volume
+            # itself is conditional — added by the reconciler's
+            # DaemonSet pod-spec patcher when a local target is bound).
+            # NB: NOT mounted unconditionally to avoid an empty mount
+            # point confusing the launcher's `[ ! -d /mnt/upstream ]`
+            # check for non-local upstream types.
+
+          # No livenessProbe. Two states this pod can be in:
+          #   1. no target configured → launcher.sh sleeps; port 9000
+          #      never binds. We DO NOT want kubelet to crashloop-restart
+          #      it — it's correctly idle.
+          #   2. rclone serve s3 running → port 9000 binds.
+          # tini (PID 1) cleanly reaps any crashed child; kubelet's OOM
+          # kill / image-pull handling cover the genuine "something is
+          # wrong" cases.
+          #
+          # Readiness is decoupled from :9000 (was a tcpSocket:9000 probe).
+          # WHY: a target-less shim sleeps and never binds :9000, so a
+          # :9000 probe kept it NotReady forever — which STALLED a
+          # DaemonSet RollingUpdate (e.g. an image-pin bump) on the idle
+          # node, making the shim un-updatable on a cluster with no backup
+          # target. The launcher now writes /var/run/backup-rclone/ready in
+          # BOTH the idle and serving branches (alive == Ready), so rollouts
+          # always complete. Trade-off: an idle pod is now a Service
+          # endpoint but isn't serving — harmless, because no backup client
+          # runs without a target, and once a target is configured every
+          # pod serves :9000 (config is cluster-wide, so pods are never
+          # split serving/idle except briefly mid-rollout). A serving pod is
+          # Ready only once rclone listens on :9000 — the launcher's watchdog
+          # writes the marker then, and stops a launch still not listening
+          # after 120 s (an upstream that never answers holds every class), so
+          # it restarts with back-off instead of reading Ready while serving
+          # nothing. A serving pod whose rclone dies exits the container
+          # (exec'd PID) → kubelet restarts it → the marker is rm'd at
+          # relaunch until it re-readies.
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "[ -f /var/run/backup-rclone/ready ]"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          # PreStop: SIGTERM goes via tini → rclone serve s3, which
+          # closes the listener and drains in-flight requests up to
+          # terminationGracePeriodSeconds. No special sleep needed —
+          # the platform-api drain orchestrator (R-X5) is responsible
+          # for waiting for in-flight BACKUPS to complete before
+          # triggering the rolling restart.
+          # lifecycle: not set — default SIGTERM handling is correct.
+
+      # 30 s grace: in-flight multipart upload chunks fail-fast on
+      # SIGTERM; clients (postgres barman-cloud, restic) retry.
+      # Longer grace just delays the roll without saving any data.
+      terminationGracePeriodSeconds: 30
+
+      volumes:
+        # ConfigMap with launcher.sh + buckets.txt. Bucket names + the
+        # entry-point script are NOT secret; ConfigMap is appropriate.
+        # 0o0400 (decimal 256) — owner-only read.
+        - name: rclone-static
+          configMap:
+            name: backup-rclone-shim-config
+            defaultMode: 256
+
+        # Secret with the rendered rclone.conf — contains the rclone-
+        # obscured upstream credentials + per-class crypt passwords.
+        # Secret (not ConfigMap) per R-X4-followup security finding:
+        # rclone-obscure is reversible by anyone with the rclone binary,
+        # so the rendered conf is effectively a credential bundle and
+        # belongs in a Secret with EncryptionConfiguration-at-rest.
+        - name: rclone-credentials
+          secret:
+            secretName: backup-rclone-shim-credentials
+            defaultMode: 256
+
+        # Per-class SFTP PEM keys. Each `<class>.pem` data entry maps
+        # to a file at /etc/rclone/ssh-keys/<class>.pem (matching the
+        # `key_file = ...` lines emitted by the renderer).
+        - name: rclone-ssh-keys
+          secret:
+            secretName: backup-rclone-shim-ssh-keys
+            defaultMode: 256
+
+        # tmpfs (memory-backed) for HOME / rclone temp / etc. Limits
+        # to 64 MiB so a runaway can't pressure node memory.
+        - name: scratch
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+
+        # R-X19: writable VFS cache for rclone serve s3 with
+        # --vfs-cache-mode writes (SFTP/CIFS/Local backends). Disk-
+        # backed emptyDir.
+        #
+        # 1.5Gi sizeLimit is 3× the rclone --vfs-cache-max-size 512M
+        # ceiling — handles the rare degraded-drain scenario where two
+        # concurrent callers (postgres + restic) both buffer ~512 MiB
+        # mid-multipart, plus rclone internal overhead for metadata
+        # and partial flush staging. With --vfs-write-back 0s the
+        # cache normally empties as soon as upstream confirms; the
+        # extra headroom is for atypical concurrency windows where
+        # the drain orchestrator's serialization briefly breaks.
+        #
+        # In-flight multiparts on pod restart are aborted; clients
+        # retry. Same lifecycle as the R-X17 versitygw sidecar.
+        - name: rclone-cache
+          emptyDir:
+            sizeLimit: 1536Mi
