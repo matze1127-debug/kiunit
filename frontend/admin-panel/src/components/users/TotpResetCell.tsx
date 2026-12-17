@@ -9,6 +9,7 @@ import ErrorPanel from '@/components/ErrorPanel';
 import { extractOperatorError } from '@/lib/extract-operator-error';
 import { useAuth } from '@/hooks/use-auth';
 import { useResetUserTotp } from '@/hooks/use-admin-users';
+import { useStepUpGate } from '@/hooks/use-step-up-gate';
 
 interface TotpResetCellProps {
   readonly userId: string;
@@ -18,6 +19,7 @@ interface TotpResetCellProps {
 export default function TotpResetCell({ userId, enabled }: TotpResetCellProps) {
   const isSuperAdmin = useAuth((s) => s.user?.role === 'super_admin');
   const reset = useResetUserTotp();
+  const recoveryGate = useStepUpGate('remove a user authenticator factor');
   const [confirming, setConfirming] = useState(false);
   const stop = (e: MouseEvent) => e.stopPropagation();
 
@@ -37,7 +39,7 @@ export default function TotpResetCell({ userId, enabled }: TotpResetCellProps) {
         )}
         {isSuperAdmin && confirming && (
           <>
-            <button type="button" disabled={reset.isPending} onClick={() => reset.mutate(userId, { onSuccess: () => setConfirming(false) })}
+            <button type="button" disabled={reset.isPending || recoveryGate.asking} onClick={() => { void recoveryGate.run(() => reset.mutateAsync(userId)).then((result) => { if (result === undefined) reset.reset(); else setConfirming(false); }).catch(() => { /* displayed below */ }); }}
               className="inline-flex items-center gap-1 rounded bg-red-600 px-2 py-0.5 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-50" data-testid={`totp-reset-confirm-${userId}`}>
               {reset.isPending && <Loader2 size={12} className="animate-spin" />} Remove app code
             </button>
@@ -45,6 +47,7 @@ export default function TotpResetCell({ userId, enabled }: TotpResetCellProps) {
           </>
         )}
       </span>
+      {recoveryGate.dialog}
       {reset.error && <ErrorPanel error={extractOperatorError(reset.error)} compact />}
     </div>
   );

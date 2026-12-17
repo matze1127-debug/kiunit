@@ -105,6 +105,54 @@ function isChildMatch(child: SimpleNavItem, pathname: string): boolean {
   return child.exact === true ? pathname === child.to : pathname.startsWith(child.to);
 }
 
+const KIUNIT_LABELS: Record<string, string> = {
+  "Dashboard": "Übersicht",
+  "Tenants": "Mandanten",
+  "Applications": "Anwendungen",
+  "Backups": "Datensicherung",
+  "System": "System",
+  "Remote Storage Targets": "Externe Speicherziele",
+  "Disaster Recovery": "Notfallwiederherstellung",
+  "Security": "Sicherheit",
+  "Posture": "Sicherheitsstatus",
+  "Network Trust": "Vertrauenswürdige Netze",
+  "Identity & Sessions": "Identität und Sitzungen",
+  "Web Defense": "Webschutz",
+  "OIDC / SSO": "OIDC / SSO",
+  "AI Agents": "KI-Agenten",
+  "Monitoring": "Überwachung",
+  "Audit Logs": "Audit-Protokolle",
+  "Cluster": "Cluster",
+  "Nodes": "Knoten",
+  "Storage": "Speicher",
+  "CPU Scheduling": "CPU-Planung",
+  "Cluster Policies": "Cluster-Richtlinien",
+  "Networking": "Netzwerk",
+  "Ingress & TLS": "Anwendungszugriff und TLS",
+  "Load Balancer": "Lastverteilung",
+  "Private Worker Tunnels": "Private Worker-Tunnel",
+  "Platform Settings": "Plattformverwaltung",
+  "Updates": "Aktualisierungen",
+  "Identity": "Identität",
+  "Hosting Plans": "Ressourcenpläne",
+  "Plesk Migration": "Plesk-Migration",
+  "Limits & Regional": "Grenzwerte und Region",
+  "DNS Providers": "DNS-Anbieter",
+  "Integrations": "Integrationen",
+  "Tenant Lifecycle Hooks": "Mandanten-Ereignisse",
+  "Notifications": "Benachrichtigungen",
+  "Export / Import": "Export / Import",
+  "Domains": "Domains",
+  "SQL Manager": "SQL-Verwaltung",
+  "Scheduled Tasks": "Geplante Aufgaben",
+  "File Manager": "Dateiverwaltung",
+  "Snapshots": "Speicherabbilder",
+  "Users": "Benutzer",
+  "SSH Keys": "SSH-Schlüssel",
+  "SFTP Access": "SFTP-Zugriff",
+  "Settings": "Einstellungen"
+};
+
 const navItems: ReadonlyArray<NavItem> = [
   { kind: 'item',  to: '/',                       icon: LayoutDashboard, label: 'Dashboard' },
   { kind: 'item',  to: '/tenants',                icon: Users,           label: 'Tenants' },
@@ -198,7 +246,8 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
   // to the same 'Hosting Platform' useDocumentTitle uses, so the tab and
   // the sidebar never disagree while /system-info is still in flight.
   const { data: systemInfo } = useSystemInfo();
-  const platformName = systemInfo?.platformName ?? 'Hosting Platform';
+  const platformName = systemInfo?.platformName ?? 'kiunit';
+  const coreMode = systemInfo?.integratedMailEnabled === false;
 
   const location = useLocation();
 
@@ -285,7 +334,7 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
           role="navigation"
           aria-label="Main"
         >
-          {navItems.map((item) => {
+          {navItems.filter((item) => !(coreMode && item.kind === 'group' && item.id === 'email')).map((item) => {
             if (item.kind === 'item') {
               const Icon = item.icon;
               return (
@@ -304,7 +353,7 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
                   }
                 >
                   <Icon size={18} />
-                  {item.label}
+                  {coreMode ? KIUNIT_LABELS[item.label] ?? item.label : item.label}
                 </NavLink>
               );
             }
@@ -326,14 +375,14 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
                   aria-expanded={isExpanded}
                 >
                   <GroupIcon size={18} />
-                  <span className="flex-1 text-left">{item.label}</span>
+                  <span className="flex-1 text-left">{coreMode ? KIUNIT_LABELS[item.label] ?? item.label : item.label}</span>
                   {isExpanded
                     ? <ChevronDown size={14} className="text-white/50" />
                     : <ChevronRight size={14} className="text-white/50" />}
                 </button>
                 {isExpanded && (
                   <div className="ml-3 mt-1 space-y-1 border-l border-white/20 pl-2">
-                    {item.children.map((c) => {
+                    {item.children.filter((c) => !(coreMode && c.to === '/backups/mail')).map((c) => {
                       const ChildIcon = c.icon;
                       return (
                         <NavLink
@@ -351,7 +400,7 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
                           }
                         >
                           <ChildIcon size={14} />
-                          {c.label}
+                          {coreMode ? KIUNIT_LABELS[c.label] ?? c.label : c.label}
                         </NavLink>
                       );
                     })}

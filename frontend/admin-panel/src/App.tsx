@@ -6,6 +6,7 @@ import Layout from '@/components/layout/Layout';
 import ProtectedRoute from '@/components/layout/ProtectedRoute';
 import { NodeTerminalHost } from '@/components/NodeTerminalHost';
 import TabRoute from '@/routes/TabRoute';
+import IntegratedMailGate from '@/components/IntegratedMailGate';
 const Login = lazy(() => import('@/pages/Login'));
 const Dashboard = lazy(() => import('@/pages/Dashboard'));
 const TenantsLayout = lazy(() => import('@/pages/tenants/TenantsLayout'));
@@ -125,7 +126,7 @@ export default function App() {
               <Route path="domains" element={<DomainsTab />} />
               <Route path="workloads" element={<WorkloadsTab />} />
               <Route path="users" element={<UsersTab />} />
-              <Route path="email-accounts" element={<EmailAccountsTab />} />
+              <Route path="email-accounts" element={<IntegratedMailGate><EmailAccountsTab /></IntegratedMailGate>} />
               <Route path="cron-jobs" element={<CronJobsTab />} />
               <Route path="sftp-users" element={<SftpUsersTab />} />
             </Route>
@@ -137,7 +138,7 @@ export default function App() {
             <Route path="backups" element={<ProtectedRoute allowedRoles={['super_admin', 'admin']}><BackupsDashboard /></ProtectedRoute>} />
             <Route path="backups/system/:tab?" element={<ProtectedRoute allowedRoles={['super_admin', 'admin']}><TabRoute page="/backups/system"><SystemBackupsPage /></TabRoute></ProtectedRoute>} />
             <Route path="backups/tenants/:tab?" element={<ProtectedRoute allowedRoles={['super_admin', 'admin']}><TabRoute page="/backups/tenants"><TenantsBackupsPage /></TabRoute></ProtectedRoute>} />
-            <Route path="backups/mail/:tab?" element={<ProtectedRoute allowedRoles={['super_admin', 'admin']}><TabRoute page="/backups/mail"><MailBackupsPage /></TabRoute></ProtectedRoute>} />
+            <Route path="backups/mail/:tab?" element={<ProtectedRoute allowedRoles={['super_admin', 'admin']}><TabRoute page="/backups/mail"><IntegratedMailGate><MailBackupsPage /></IntegratedMailGate></TabRoute></ProtectedRoute>} />
             <Route path="backups/targets" element={<ProtectedRoute allowedRoles={['super_admin', 'admin']}><RemoteStorageTargetsPage /></ProtectedRoute>} />
             <Route path="backups/disaster-recovery" element={<ProtectedRoute allowedRoles={['super_admin', 'admin']}><DisasterRecoveryPage /></ProtectedRoute>} />
             {/* Security Hub */}
@@ -154,11 +155,11 @@ export default function App() {
             <Route path="monitoring/audit-logs" element={<AuditLogs />} />
 
             {/* Email */}
-            <Route path="email" element={<Navigate to="/email/domains" replace />} />
-            <Route path="email/domains" element={<EmailDomainsPage />} />
-            <Route path="email/settings/:tab?" element={<TabRoute page="/email/settings"><EmailSettingsPage /></TabRoute>} />
-            <Route path="email/operations/:tab?" element={<TabRoute page="/email/operations"><EmailOperationsPage /></TabRoute>} />
-            <Route path="email/drift" element={<EmailDriftPage />} />
+            <Route path="email" element={<IntegratedMailGate><Navigate to="/email/domains" replace /></IntegratedMailGate>} />
+            <Route path="email/domains" element={<IntegratedMailGate><EmailDomainsPage /></IntegratedMailGate>} />
+            <Route path="email/settings/:tab?" element={<IntegratedMailGate><TabRoute page="/email/settings"><EmailSettingsPage /></TabRoute></IntegratedMailGate>} />
+            <Route path="email/operations/:tab?" element={<IntegratedMailGate><TabRoute page="/email/operations"><EmailOperationsPage /></TabRoute></IntegratedMailGate>} />
+            <Route path="email/drift" element={<IntegratedMailGate><EmailDriftPage /></IntegratedMailGate>} />
 
             {/* Cluster — operations / infrastructure (replaces standalone
                 Nodes & Storage + the cluster-relevant slices of the

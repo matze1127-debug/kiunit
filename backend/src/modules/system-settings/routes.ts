@@ -3,6 +3,7 @@ import { authenticate, requireRole } from '../../middleware/auth.js';
 import { success } from '../../shared/response.js';
 import { ApiError } from '../../shared/errors.js';
 import * as service from './service.js';
+import { resolveIntegratedMailEnabled } from '../../config/integrated-mail.js';
 import { reconcileIngressHosts, extractHost } from './ingress-reconciler.js';
 import {
   probeUrlHealth,
@@ -53,6 +54,7 @@ export async function systemSettingsRoutes(app: FastifyInstance): Promise<void> 
     const settings = await service.getSettings(app.db);
     return success({
       platformName: settings.platformName,
+      integratedMailEnabled: resolveIntegratedMailEnabled(process.env.KIUNIT_INTEGRATED_MAIL_ENABLED),
       supportEmail: settings.supportEmail ?? null,
       supportUrl: settings.supportUrl ?? null,
       adminPanelUrl: settings.adminPanelUrl ?? null,

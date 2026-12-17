@@ -1101,23 +1101,33 @@ export async function listCatalogEntries(
     );
   }
 
+  // JS Dates preserve milliseconds, whereas PostgreSQL timestamps may include
+  // microseconds. Use the same precision on both sides plus a unique ID tie-breaker.
+  // Entries imported together must not disappear at the 100-item page boundary.
+  const createdMs = sql`date_trunc('milliseconds', ${catalogEntries.createdAt})`;
+  const countWhere = conditions.length > 0 ? and(...conditions) : undefined;
   if (cursor) {
     const decoded = decodeCursor(cursor);
-    conditions.push(
-      sort.direction === 'desc'
-        ? lt(catalogEntries.createdAt, new Date(decoded.sort))
-        : gt(catalogEntries.createdAt, new Date(decoded.sort)),
-    );
+    const date = new Date(decoded.sort);
+    if (decoded.resource !== 'catalog_entry' || !Number.isFinite(date.getTime())) {
+      throw new ApiError('INVALID_CURSOR', 'Invalid catalog cursor', 400);
+    }
+    const sortDate = date.toISOString();
+    conditions.push(sort.direction === 'desc'
+      ? sql`(${createdMs}, ${catalogEntries.id}) < (${sortDate}::timestamp, ${decoded.id})`
+      : sql`(${createdMs}, ${catalogEntries.id}) > (${sortDate}::timestamp, ${decoded.id})`);
   }
 
-  const orderBy = sort.direction === 'desc' ? desc(catalogEntries.createdAt) : asc(catalogEntries.createdAt);
+  const orderBy = sort.direction === 'desc'
+    ? [desc(createdMs), desc(catalogEntries.id)]
+    : [asc(createdMs), asc(catalogEntries.id)];
   const where = conditions.length > 0 ? and(...conditions) : undefined;
 
   const rows = await db
     .select()
     .from(catalogEntries)
     .where(where)
-    .orderBy(orderBy)
+    .orderBy(...orderBy)
     .limit(limit + 1);
 
   const hasMore = rows.length > limit;
@@ -1136,7 +1146,7 @@ export async function listCatalogEntries(
   const [countResult] = await db
     .select({ count: sql<number>`count(*)` })
     .from(catalogEntries)
-    .where(where);
+    .where(countWhere);
 
   return {
     data,

@@ -44,6 +44,9 @@ import { renderForDelivery } from '../templates/render-for-delivery.js';
 import { recordDegradedRender, clampDegradedVars } from './degraded.js';
 import { resolveNotificationLinks, renderActionButtons, inlineLink } from '../action-links.js';
 import { effectiveChannels, categoryMeta } from '../routing/effective-channels.js';
+import { coreNotificationChannels } from '../routing/core-channels.js';
+import { getProviderForCategoryEmail } from '../providers/service.js';
+import { resolveIntegratedMailEnabled } from '../../../config/integrated-mail.js';
 import {
   platformName,
   tenantIdentity,
@@ -506,7 +509,11 @@ export async function emitEvent(db: Database, opts: EmitEventOptions): Promise<E
     tenantId: opts.tenantId ?? null,
     tenantScopedContent: opts.tenantScopedContent,
   });
-  const routedChannels = routed.channels;
+  const coreMode = !resolveIntegratedMailEnabled(process.env.KIUNIT_INTEGRATED_MAIL_ENABLED);
+  const smtpConfigured = !coreMode || Boolean((await getProviderForCategoryEmail(db, category.id))?.smtpHost);
+  const routedChannels = coreMode
+    ? coreNotificationChannels(routed.channels, category.id, smtpConfigured)
+    : routed.channels;
   if (routed.excluded.length > 0 && process.env.NOTIFICATION_ROUTING_DEBUG === 'true') {
     for (const ex of routed.excluded) {
       // eslint-disable-next-line no-console
@@ -935,6 +942,10 @@ export async function emitEvent(db: Database, opts: EmitEventOptions): Promise<E
     if (email) alreadyMailed.add(email.trim().toLowerCase());
   }
   for (const address of externalRecipients) {
+    if (!smtpConfigured) {
+      statuses.push({ userId: null, channel: 'email', status: 'skipped', error: 'smtp_not_configured' });
+      continue;
+    }
     if (alreadyMailed.has(address.trim().toLowerCase())) {
       statuses.push({ userId: null, channel: 'email', status: 'skipped', error: 'duplicate_recipient' });
       continue;

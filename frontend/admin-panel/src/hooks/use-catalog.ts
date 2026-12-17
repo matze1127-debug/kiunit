@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api-client';
+import { collectCatalogPages } from '@insula/api-contracts';
 
 export interface CatalogEntry {
   readonly id: string;
@@ -59,11 +60,14 @@ export function useCatalog(type?: string) {
   const params = new URLSearchParams();
   if (type) params.set('type', type);
   params.set('limit', '100');
-  const qs = params.toString();
 
   return useQuery({
     queryKey: ['catalog', type],
-    queryFn: () => apiFetch<CatalogListResponse>(`/api/v1/catalog?${qs}`),
+    queryFn: ({ signal }) => collectCatalogPages<CatalogEntry>(cursor => {
+      const page = new URLSearchParams(params);
+      if (cursor) page.set('cursor', cursor);
+      return apiFetch<CatalogListResponse>(`/api/v1/catalog?${page.toString()}`, { signal });
+    }),
     staleTime: 60_000,
   });
 }

@@ -27,6 +27,54 @@ import { useSystemInfo } from '@/hooks/use-system-info';
    infrastructure detail for no benefit. The admin sidebar keeps it — that
    audience DOES act on it. */
 
+const KIUNIT_LABELS: Record<string, string> = {
+  "Dashboard": "Übersicht",
+  "Tenants": "Mandanten",
+  "Applications": "Anwendungen",
+  "Backups": "Datensicherung",
+  "System": "System",
+  "Remote Storage Targets": "Externe Speicherziele",
+  "Disaster Recovery": "Notfallwiederherstellung",
+  "Security": "Sicherheit",
+  "Posture": "Sicherheitsstatus",
+  "Network Trust": "Vertrauenswürdige Netze",
+  "Identity & Sessions": "Identität und Sitzungen",
+  "Web Defense": "Webschutz",
+  "OIDC / SSO": "OIDC / SSO",
+  "AI Agents": "KI-Agenten",
+  "Monitoring": "Überwachung",
+  "Audit Logs": "Audit-Protokolle",
+  "Cluster": "Cluster",
+  "Nodes": "Knoten",
+  "Storage": "Speicher",
+  "CPU Scheduling": "CPU-Planung",
+  "Cluster Policies": "Cluster-Richtlinien",
+  "Networking": "Netzwerk",
+  "Ingress & TLS": "Anwendungszugriff und TLS",
+  "Load Balancer": "Lastverteilung",
+  "Private Worker Tunnels": "Private Worker-Tunnel",
+  "Platform Settings": "Plattformverwaltung",
+  "Updates": "Aktualisierungen",
+  "Identity": "Identität",
+  "Hosting Plans": "Ressourcenpläne",
+  "Plesk Migration": "Plesk-Migration",
+  "Limits & Regional": "Grenzwerte und Region",
+  "DNS Providers": "DNS-Anbieter",
+  "Integrations": "Integrationen",
+  "Tenant Lifecycle Hooks": "Mandanten-Ereignisse",
+  "Notifications": "Benachrichtigungen",
+  "Export / Import": "Export / Import",
+  "Domains": "Domains",
+  "SQL Manager": "SQL-Verwaltung",
+  "Scheduled Tasks": "Geplante Aufgaben",
+  "File Manager": "Dateiverwaltung",
+  "Snapshots": "Speicherabbilder",
+  "Users": "Benutzer",
+  "SSH Keys": "SSH-Schlüssel",
+  "SFTP Access": "SFTP-Zugriff",
+  "Settings": "Einstellungen"
+};
+
 const navItems = [
   { to: '/', icon: LayoutDashboard, label: 'Dashboard' },
   { to: '/domains', icon: Globe, label: 'Domains' },
@@ -56,7 +104,8 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
   // to the same 'Hosting Platform' useDocumentTitle uses, so the tab and
   // the sidebar never disagree while /system-info is still in flight.
   const { data: systemInfo } = useSystemInfo();
-  const platformName = systemInfo?.platformName ?? 'Hosting Platform';
+  const platformName = systemInfo?.platformName ?? 'kiunit';
+  const coreMode = systemInfo?.integratedMailEnabled === false;
   // Private Workers is a tab of Applications now (pages/Applications.tsx).
 
   return (
@@ -99,7 +148,7 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
           role="navigation"
           aria-label="Main"
         >
-          {navItems.map(({ to, icon: Icon, label }) => (
+          {navItems.filter(({ to }) => !(coreMode && to === '/email')).map(({ to, icon: Icon, label }) => (
             <NavLink
               key={to}
               to={to}
@@ -115,7 +164,7 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
               }
             >
               <Icon size={18} />
-              {label}
+              {coreMode ? KIUNIT_LABELS[label] ?? label : label}
             </NavLink>
           ))}
         </nav>

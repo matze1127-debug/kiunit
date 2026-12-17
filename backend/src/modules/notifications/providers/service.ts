@@ -22,8 +22,15 @@ import { NTFY_DEFAULT_SERVER_URL } from '@insula/api-contracts';
 import type { CoreV1Api } from '@kubernetes/client-node';
 import { buildProviderTestMessage } from './test-message.js';
 import { readStalwartMasterCredentials } from './stalwart-master-creds.js';
+import { resolveIntegratedMailEnabled } from '../../../config/integrated-mail.js';
 
 type Row = typeof notificationProviders.$inferSelect;
+
+function providerPermitted(row: Row | null | undefined): Row | null {
+  if (!row) return null;
+  if (row.providerType === 'stalwart-internal' && !resolveIntegratedMailEnabled(process.env.KIUNIT_INTEGRATED_MAIL_ENABLED)) return null;
+  return row;
+}
 
 function rowToResponse(row: Row): NotificationProviderResponse {
   return {
@@ -99,7 +106,7 @@ export async function getDefaultProviderRow(
       eq(notificationProviders.enabled, true),
     ))
     .limit(1);
-  return row ?? null;
+  return providerPermitted(row);
 }
 
 /**
@@ -143,7 +150,7 @@ export async function getProviderForCategoryEmail(
     // Override is set; honour it strictly. Missing/disabled → null
     // (NOT a fall-through to default) so the operator's "stop using
     // this provider" toggle takes effect.
-    return override ?? null;
+    return providerPermitted(override);
   }
   return await getDefaultProviderRow(db, 'email');
 }
@@ -166,6 +173,9 @@ export async function createProvider(
   // them defensively here so a refactor that loosens the schema
   // can't accidentally persist credentials we'd silently ignore.
   const isStalwartInternal = input.providerType === 'stalwart-internal';
+  if (isStalwartInternal && !resolveIntegratedMailEnabled(process.env.KIUNIT_INTEGRATED_MAIL_ENABLED)) {
+    throw new ApiError('OPERATION_NOT_ALLOWED', 'Integrated mail is disabled; configure external SMTP instead', 409);
+  }
   const isNtfy = input.providerType === 'ntfy';
   const channel = isNtfy ? ('ntfy' as const) : ('email' as const);
   const passwordEncrypted = !isStalwartInternal && input.authPassword
@@ -289,6 +299,7 @@ interface TestSmtpIdentity {
  */
 async function resolveTestSmtpIdentity(row: Row, ctx: TestProviderContext): Promise<TestSmtpIdentity | null> {
   if (row.providerType === 'stalwart-internal') {
+    if (!providerPermitted(row)) return null;
     const read = ctx.readStalwartMasterCreds ?? readStalwartMasterCredentials;
     const creds = await read(ctx.k8sCore ?? null);
     if (!creds) return null;

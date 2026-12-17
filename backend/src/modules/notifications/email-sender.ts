@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
 import { users, smtpRelayConfigs } from '../../db/schema.js';
 import { decrypt } from '../oidc/crypto.js';
 import { sendViaStalwartMaster } from './channels/email-stalwart-master.js';
+import { resolveIntegratedMailEnabled } from '../../config/integrated-mail.js';
 import type { Database } from '../../db/index.js';
 
 interface NotificationRow {
@@ -62,6 +63,7 @@ export async function sendNotificationEmail(
     // address comes from relay.from_address and the auth_password is
     // properly decrypted with the platform key.
     if (relay.providerType === 'stalwart-internal') {
+      if (!resolveIntegratedMailEnabled(process.env.KIUNIT_INTEGRATED_MAIL_ENABLED)) return;
       await sendViaStalwartMaster(
         {
           smtpHost: relay.smtpHost,

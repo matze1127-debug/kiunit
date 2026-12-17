@@ -61,6 +61,13 @@ spec:
           env:
             - name: NODE_ENV
               value: production
+            # Transitional kiunit experiment; legacy environments omit this key.
+            - name: KIUNIT_INTEGRATED_MAIL_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: kiunit-integrated-mail-enabled
+                  optional: true
             # Trust extra root CAs (mounted from the optional platform-extra-ca-trust
             # secret) for Node's server-side https clients — see the extra-ca-trust
             # volumeMount. Empty/absent bundle is fine: Node then trusts only its built-in

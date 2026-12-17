@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react';
+import { useStepUpGate } from '@/hooks/use-step-up-gate';
 import {
   Users, Plus, Loader2, AlertCircle, Trash2, X, Info,
   Edit2, Power, PowerOff, KeyRound, CheckCircle, Copy,
@@ -111,6 +112,7 @@ export default function SubUsers() {
   const [disableConfirmId, setDisableConfirmId] = useState<string | null>(null);
   const [editingUser, setEditingUser] = useState<SubUser | null>(null);
   const [resetPasswordUser, setResetPasswordUser] = useState<SubUser | null>(null);
+  const recoveryGate = useStepUpGate('reset a user password');
   // The password the server generated for the user we just created.
   // Held until the operator dismisses it — it cannot be re-fetched.
   const [newCredentials, setNewCredentials] = useState<{ email: string; password: string } | null>(null);
@@ -400,16 +402,18 @@ export default function SubUsers() {
           }}
           onConfirm={async () => {
             try {
-              await resetPassword.mutateAsync({ userId: resetPasswordUser.id });
+              const result = await recoveryGate.run(() => resetPassword.mutateAsync({ userId: resetPasswordUser.id }));
+              if (result === undefined) resetPassword.reset();
             } catch {
               // Error surfaces via resetPassword.error inside the modal
             }
           }}
-          isPending={resetPassword.isPending}
+          isPending={resetPassword.isPending || recoveryGate.asking}
           newPassword={resetPassword.data?.data.password ?? null}
           error={resetPassword.error}
         />
       )}
+      {recoveryGate.dialog}
     </div>
   );
 }

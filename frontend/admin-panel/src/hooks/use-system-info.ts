@@ -4,6 +4,7 @@ import { apiFetch } from '@/lib/api-client';
 
 export interface SystemInfo {
   readonly platformName: string;
+  readonly integratedMailEnabled?: boolean;
   readonly supportEmail: string | null;
   readonly supportUrl: string | null;
   readonly adminPanelUrl: string | null;

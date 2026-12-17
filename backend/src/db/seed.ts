@@ -4,6 +4,7 @@ import { getDb, closeDb } from './index.js';
 import { rbacRoles, regions, hostingPlans, users, catalogRepositories, oidcProviders, systemSettings } from './schema.js';
 import { encrypt } from '../modules/oidc/crypto.js';
 import { dexHost, resolveBaseDomain } from '../config/domains.js';
+import { resolveIntegratedMailEnabled } from '../config/integrated-mail.js';
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) {
@@ -28,8 +29,9 @@ const ingressBaseDomain = process.env.INGRESS_BASE_DOMAIN ?? null;
 // R16: platform apex. Bootstrap sets PLATFORM_BASE_DOMAIN equal to the ingress
 // domain by default, so the apex seeds equal (zero behaviour change).
 const platformDomain = process.env.PLATFORM_BASE_DOMAIN ?? ingressBaseDomain;
-const platformName = process.env.PLATFORM_NAME ?? 'Hosting Platform';
-const platformTimezone = process.env.PLATFORM_TIMEZONE ?? 'UTC';
+const platformName = process.env.PLATFORM_NAME ?? 'kiunit';
+const integratedMailEnabled = resolveIntegratedMailEnabled(process.env.KIUNIT_INTEGRATED_MAIL_ENABLED);
+const platformTimezone = process.env.PLATFORM_TIMEZONE ?? 'Europe/Berlin';
 const apiRateLimit = process.env.API_RATE_LIMIT ? parseInt(process.env.API_RATE_LIMIT, 10) : 100;
 
 await db.insert(systemSettings).values({
@@ -81,14 +83,16 @@ if (ingressBaseDomain) {
   // clobbers an operator-chosen hostname.
   // R16: the mail host follows the platform apex (platform_domain), not the
   // ingress/CNAME domain. They seed equal, so this is identical on bootstrap.
-  const apexForMail = (platformDomain ?? ingressBaseDomain).replace(/\.+$/, '');
-  const mailServerHostname = `mail.${apexForMail}`;
-  await db.execute(sql`
-    INSERT INTO platform_settings (setting_key, setting_value, updated_at)
-    VALUES ('mail_server_hostname', ${mailServerHostname}, NOW())
-    ON CONFLICT (setting_key) DO UPDATE
-    SET setting_value = COALESCE(NULLIF(platform_settings.setting_value, ''), EXCLUDED.setting_value)
-  `);
+  if (integratedMailEnabled) {
+    const apexForMail = (platformDomain ?? ingressBaseDomain).replace(/\.+$/, '');
+    const mailServerHostname = `mail.${apexForMail}`;
+    await db.execute(sql`
+      INSERT INTO platform_settings (setting_key, setting_value, updated_at)
+      VALUES ('mail_server_hostname', ${mailServerHostname}, NOW())
+      ON CONFLICT (setting_key) DO UPDATE
+      SET setting_value = COALESCE(NULLIF(platform_settings.setting_value, ''), EXCLUDED.setting_value)
+    `);
+  }
 }
 console.log('  Seeded system settings (fills NULL columns only)');
 

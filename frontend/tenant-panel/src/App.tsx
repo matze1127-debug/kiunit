@@ -6,6 +6,7 @@ import Layout from '@/components/layout/Layout';
 import ProtectedRoute from '@/components/layout/ProtectedRoute';
 import RouteFallback from '@/components/RouteFallback';
 import TabRoute from '@/routes/TabRoute';
+import IntegratedMailGate from '@/components/IntegratedMailGate';
 const Login = lazy(() => import('@/pages/Login'));
 const Dashboard = lazy(() => import('@/pages/Dashboard'));
 const Domains = lazy(() => import('@/pages/Domains'));
@@ -110,7 +111,7 @@ export default function App() {
             <Route path="cron-jobs" element={<LifecycleGate><CronJobs /></LifecycleGate>} />
             <Route path="files" element={<LifecycleGate><Files /></LifecycleGate>} />
             <Route path="snapshots" element={<LifecycleGate allowDuringStorageOp><Snapshots /></LifecycleGate>} />
-            <Route path="email/:tab?" element={<LifecycleGate><TabRoute page="/email"><Email /></TabRoute></LifecycleGate>} />
+            <Route path="email/:tab?" element={<LifecycleGate><IntegratedMailGate><TabRoute page="/email"><Email /></TabRoute></IntegratedMailGate></LifecycleGate>} />
             <Route path="backups" element={<LifecycleGate><Backups /></LifecycleGate>} />
             <Route path="backups/restore/:bundleId" element={<LifecycleGate><TenantRestoreCart /></LifecycleGate>} />
             <Route path="users" element={<LifecycleGate><SubUsers /></LifecycleGate>} />
