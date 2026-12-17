@@ -1,5 +1,6 @@
 import { NavLink, Outlet } from 'react-router-dom';
 import clsx from 'clsx';
+import { useSystemInfo } from '@/hooks/use-system-info';
 import { HardDrive, Users, Globe, Boxes, UserCircle, Mail, Clock } from 'lucide-react';
 
 interface TabDef {
@@ -19,13 +20,15 @@ const TABS: readonly TabDef[] = [
 ];
 
 export default function TenantsLayout() {
+  const { data: systemInfo } = useSystemInfo();
+  const coreMode = systemInfo?.integratedMailEnabled === false;
   return (
     <div className="space-y-6">
       <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">Tenants</h1>
 
       <div className="border-b border-gray-200 dark:border-gray-700">
         <nav className="-mb-px flex flex-wrap gap-x-6" aria-label="Tenants tabs" data-tab-strip>
-          {TABS.map((tab) => (
+          {TABS.filter((tab) => !(coreMode && tab.to === '/tenants/email-accounts')).map((tab) => (
             <NavLink
               key={tab.to}
               to={tab.to}
