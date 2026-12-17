@@ -21,7 +21,7 @@ jobs:
       - run: npm run build -w @insula/api-contracts
       - run: npm run typecheck -w @insula/backend
       - name: Test integrated mail compatibility switch
-        run: npm run test -w @insula/backend -- src/config/integrated-mail.test.ts
+        run: npm run test -w @insula/backend -- src/config/integrated-mail.test.ts src/modules/notifications/routing/core-channels.test.ts
   overlay:
     runs-on: ubuntu-latest
     steps:
