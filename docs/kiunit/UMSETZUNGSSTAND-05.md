@@ -1,0 +1,5 @@
+# Umsetzung 05 – vorhandene Kontowiederherstellung ohne SMTP absichern
+
+Insula enthält bereits servergenerierte, einmalig angezeigte Mandantenpasswörter, Admin-Passwortänderung, Passkeys und TOTP-Backupcodes. Kein zweiter Reset-Dienst. Im kiunit-Profil sind Mandanten-Passwortreset, Admin-Passwortänderung durch Superadmin und administratives TOTP-Entfernen jetzt mit dem bestehenden kurzen Step-up geschützt; API-Token und Impersonation sind ausgeschlossen. Bestehende Mandanten- und Rollenprüfungen bleiben wirksam. Die betroffenen Mandanten- und TOTP-Dialoge verwenden die vorhandene Step-up-Komponente. Reset-Antworten werden nicht gecacht, Refresh-Sitzungen werden widerrufen. Vorherige Access-JWTs können bis zum Ablauf gültig bleiben; ein vollständiger Recovery-Prozess für den letzten Administrator, explizite Identitätsprüfung/Übergabe, verpflichtender Passwortwechsel, Audit-/Rate-Limit-/MFA- und Live-Tests stehen aus. Keine Aktivierung in Bestandsinstallationen.
+
+CI-Buildreihenfolge korrigiert: gemeinsames ui-restore-cart vor beiden Frontends bauen.

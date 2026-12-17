@@ -25,6 +25,7 @@ import { success, paginated } from '../../shared/response.js';
 import { parseBody } from '../../shared/validate-body.js';
 import { parsePaginationParams } from '../../shared/pagination.js';
 import { ApiError } from '../../shared/errors.js';
+import { assertCoreAccountRecovery } from '../auth/core-account-recovery.js';
 import {
   deleteTenantQuerySchema, tenantListFiltersSchema, type ImpersonationStartResponseData, type TenantPlacementDetail,
 } from '@insula/api-contracts';
@@ -735,6 +736,8 @@ export async function tenantRoutes(app: FastifyInstance): Promise<void> {
       );
     }
 
+    await assertCoreAccountRecovery(app.db, request.user);
+    reply.header('Cache-Control', 'no-store');
     const password = await resetSubUserPassword(
       makeDrizzleSubUsersDb(app.db),
       tenantId,

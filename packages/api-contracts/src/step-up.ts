@@ -44,6 +44,7 @@ export const stepUpPurposeSchema = z.union([
   z.literal('cert_download'),
   z.literal('release_source'),
   z.literal('passkey_register'),
+  z.literal('account_recovery'),
 ]);
 export type StepUpPurpose = z.infer<typeof stepUpPurposeSchema>;
 

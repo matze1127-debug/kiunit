@@ -10,6 +10,7 @@ import { eraseUserNotifications } from '../notifications/retention/gdpr-erasure.
 import { success, paginated } from '../../shared/response.js';
 import { parseBody } from '../../shared/validate-body.js';
 import { ApiError } from '../../shared/errors.js';
+import { assertCoreAccountRecovery } from '../auth/core-account-recovery.js';
 import { parsePaginationParams } from '../../shared/pagination.js';
 import { findSessionIdByHash, hashRefreshToken, listActiveSessionsForUser, revokeAllUserRefreshTokens, revokeRefreshTokenById } from '../auth/refresh-token-service.js';
 import { encodeListCursor, listCursorCondition, listOrderBy, listSortKeySelect, resolveListSort, withoutSortKey, type SortFields } from '../../shared/list-sort.js';
@@ -274,7 +275,9 @@ export async function adminUserRoutes(app: FastifyInstance): Promise<void> {
     if (!UUID_RE.test(userId)) throw new ApiError('INVALID_ID', 'userId must be a UUID', 400);
     const [target] = await app.db.select({ id: users.id }).from(users).where(eq(users.id, userId)).limit(1);
     if (!target) throw new ApiError('USER_NOT_FOUND', `User ${userId} not found`, 404);
+    await assertCoreAccountRecovery(app.db, request.user);
     const wasEnabled = await clearTotp(app.db, userId);
+    if (wasEnabled) await revokeAllUserRefreshTokens(app.db, userId, 'admin_revoke');
     return success({ wasEnabled });
   });
 
@@ -408,6 +411,7 @@ export async function adminUserRoutes(app: FastifyInstance): Promise<void> {
     if (parsed.data.role_name !== undefined) updateValues.roleName = parsed.data.role_name;
     if (parsed.data.status !== undefined) updateValues.status = parsed.data.status;
     if (parsed.data.password !== undefined) {
+      await assertCoreAccountRecovery(app.db, request.user);
       updateValues.passwordHash = await bcrypt.hash(parsed.data.password, 12);
     }
 

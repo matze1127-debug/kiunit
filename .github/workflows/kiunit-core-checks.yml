@@ -19,11 +19,12 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build -w @insula/api-contracts
+      - run: npm run build -w @insula/ui-restore-cart
       - run: npm run typecheck -w @insula/backend
       - run: npm run typecheck --workspace=frontend/admin-panel
       - run: npm run typecheck --workspace=frontend/tenant-panel
       - name: Test integrated mail compatibility switch
-        run: npm run test -w @insula/backend -- src/config/integrated-mail.test.ts src/modules/notifications/routing/core-channels.test.ts
+        run: npm run test -w @insula/backend -- src/config/integrated-mail.test.ts src/modules/notifications/routing/core-channels.test.ts src/modules/auth/core-account-recovery.test.ts
   overlay:
     runs-on: ubuntu-latest
     steps:
